@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OmniCAD <omnicad@localhost>
+Date: Tue, 1 Dec 2026 08:42:20 +0900
+Subject: [PATCH] DATATABLE: read and write the owner/pointer cell types (6-9)
+
+Column types 6 (hard owner), 7 (soft owner), 8 (hard pointer) and 9 (soft pointer) hold an
+object handle like type 5, under DXF codes 360, 350, 340 and 330 and the matching DWG
+reference types. The DXF reader rejected them with 'Not implemented: DATATABLE cell type 6',
+which failed the whole DXF to DWG conversion (AutoCAD 2004 sample drawings).
+---
+ .../object_reader/class_object.rs             |  2 +-
+ .../object_writer/class_object.rs             |  7 +++--
+ src/io/dxf/reader/section_reader.rs           |  5 ++--
+ src/io/dxf/writer/section_writer.rs           |  6 ++--
+ src/objects/class_object.rs                   | 29 +++++++++++++++++--
+ 5 files changed, 38 insertions(+), 11 deletions(-)
+
+diff --git a/src/io/dwg/dwg_stream_readers/object_reader/class_object.rs b/src/io/dwg/dwg_stream_readers/object_reader/class_object.rs
+index 88eb92a..ef0cddc 100644
+--- a/src/io/dwg/dwg_stream_readers/object_reader/class_object.rs
++++ b/src/io/dwg/dwg_stream_readers/object_reader/class_object.rs
+@@ -899,7 +899,7 @@ pub fn read_class_object_data(
+                         DataTableCellType::Double => value.real = reader.read_bit_double(),
+                         DataTableCellType::Text => value.text = reader.read_variable_text(),
+                         DataTableCellType::Point => value.point = reader.read_3bit_double(),
+-                        DataTableCellType::ObjectId => {
++                        kind if kind.is_object_id() => {
+                             value.handle = Handle::from(reader.read_handle());
+                         }
+                         _ => return None,
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/class_object.rs b/src/io/dwg/dwg_stream_writers/object_writer/class_object.rs
+index f4d3095..84e8bba 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/class_object.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/class_object.rs
+@@ -744,9 +744,10 @@ impl<'a> DwgObjectWriter<'a> {
+                             DataTableCellType::Double => self.writer.write_bit_double(row.real),
+                             DataTableCellType::Text => self.writer.write_variable_text(&row.text),
+                             DataTableCellType::Point => self.writer.write_3bit_double(row.point),
+-                            DataTableCellType::ObjectId => self
+-                                .writer
+-                                .write_handle(DwgReferenceType::SoftPointer, row.handle.value()),
++                            kind if kind.is_object_id() => self.writer.write_handle(
++                                kind.dwg_reference_type().unwrap_or(DwgReferenceType::SoftPointer),
++                                row.handle.value(),
++                            ),
+                             _ => unreachable!("DATATABLE validated by object writer"),
+                         }
+                     }
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index a6b6215..1fd5e87 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -6062,8 +6062,9 @@ impl<'a> SectionReader<'a> {
+                             DataTableCellType::Double => value.real = fields.f64(section, 40),
+                             DataTableCellType::Text => value.text = fields.string(section, 3),
+                             DataTableCellType::Point => value.point = fields.point3(section, 10),
+-                            DataTableCellType::ObjectId => {
+-                                value.handle = fields.handle(section, 331)
++                            kind if kind.is_object_id() => {
++                                value.handle =
++                                    fields.handle(section, kind.dxf_handle_code().unwrap_or(331))
+                             }
+                             _ => unreachable!("cell type checked above"),
+                         }
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index 8f6866f..ae66d61 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -7098,9 +7098,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+                                 self.writer.write_double(20, row.point.y)?;
+                                 self.writer.write_double(30, row.point.z)?;
+                             }
+-                            DataTableCellType::ObjectId => {
+-                                self.writer.write_handle(331, row.handle)?
+-                            }
++                            kind if kind.is_object_id() => self
++                                .writer
++                                .write_handle(kind.dxf_handle_code().unwrap_or(331), row.handle)?,
+                             _ => unreachable!("DATATABLE validated above"),
+                         }
+                     }
+diff --git a/src/objects/class_object.rs b/src/objects/class_object.rs
+index 21fe90d..b603b57 100644
+--- a/src/objects/class_object.rs
++++ b/src/objects/class_object.rs
+@@ -1118,8 +1118,33 @@ impl DataTableCellType {
+     pub(crate) fn has_native_codec(self) -> bool {
+         matches!(
+             self,
+-            Self::Integer | Self::Double | Self::Text | Self::Point | Self::ObjectId
+-        )
++            Self::Integer | Self::Double | Self::Text | Self::Point
++        ) || self.is_object_id()
++    }
++
++    /// DXF group code of an object-id cell: 331 (object id), 360 (hard owner), 350 (soft
++    /// owner), 340 (hard pointer), 330 (soft pointer), as AutoCAD writes them.
++    pub(crate) fn dxf_handle_code(self) -> Option<i32> {
++        Some(match self {
++            Self::ObjectId => 331,
++            Self::HardOwnerId => 360,
++            Self::SoftOwnerId => 350,
++            Self::HardPointerId => 340,
++            Self::SoftPointerId => 330,
++            _ => return None,
++        })
++    }
++
++    /// DWG reference type of an object-id cell's handle.
++    pub(crate) fn dwg_reference_type(self) -> Option<crate::io::dwg::DwgReferenceType> {
++        use crate::io::dwg::DwgReferenceType as R;
++        Some(match self {
++            Self::ObjectId | Self::SoftPointerId => R::SoftPointer,
++            Self::HardOwnerId => R::HardOwnership,
++            Self::SoftOwnerId => R::SoftOwnership,
++            Self::HardPointerId => R::HardPointer,
++            _ => return None,
++        })
+     }
+ }
+ 
