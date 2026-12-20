@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://jwgo.github.io/sunsucad/sitemap.xml

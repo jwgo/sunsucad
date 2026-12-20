@@ -3,124 +3,507 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>순수CAD 개인정보처리방침 · Sunsu CAD Privacy Policy</title>
+<title>순수CAD - 광고 없는 무료 CAD 앱 (DWG, DXF 보기와 편집)</title>
+<meta name="description" content="DWG, DXF 도면을 휴대폰에서 열어 보고, 길이와 면적을 재고, 고치는 무료 캐드 앱입니다. 광고, 유료 결제, 회원 가입이 없고 인터넷 접근 권한도 없어 도면이 휴대폰 밖으로 나가지 않습니다.">
+<link rel="canonical" href="https://jwgo.github.io/sunsucad/">
+<meta name="theme-color" content="#ffffff">
+<meta name="format-detection" content="telephone=no">
+<meta name="application-name" content="순수CAD">
+<meta name="author" content="순수소프트">
+
+<!-- 사이트 소유 확인 메타 태그 자리 (값이 나오면 주석을 풀고 content 값을 넣습니다)
+<meta name="google-site-verification" content="">
+<meta name="naver-site-verification" content="">
+-->
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="순수CAD">
+<meta property="og:locale" content="ko_KR">
+<meta property="og:url" content="https://jwgo.github.io/sunsucad/">
+<meta property="og:title" content="순수CAD - 광고 없는 무료 CAD 앱">
+<meta property="og:description" content="DWG, DXF 도면을 휴대폰에서 열어 보고, 재고, 고치는 무료 캐드 앱입니다. 광고, 유료 결제, 회원 가입이 없습니다.">
+<meta property="og:image" content="https://jwgo.github.io/sunsucad/assets/img/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="순수CAD 로고와 아파트 평면도를 연 휴대폰 화면, 광고 없는 무료 CAD 앱이라는 문구">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="순수CAD - 광고 없는 무료 CAD 앱">
+<meta name="twitter:description" content="DWG, DXF 도면을 휴대폰에서 보고, 재고, 고칩니다. 광고, 결제, 회원 가입이 없습니다.">
+<meta name="twitter:image" content="https://jwgo.github.io/sunsucad/assets/img/og.png">
+
+<link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="assets/img/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="assets/img/apple-touch-icon.png">
+<link rel="preload" href="assets/fonts/sunsu-web-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/sunsu-web-400.woff2" as="font" type="font/woff2" crossorigin>
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": "https://jwgo.github.io/sunsucad/#org",
+      "name": "순수소프트",
+      "email": "supasoft@naver.com",
+      "url": "https://jwgo.github.io/sunsucad/",
+      "sameAs": ["https://github.com/jwgo"]
+    },
+    {
+      "@type": "WebSite",
+      "@id": "https://jwgo.github.io/sunsucad/#site",
+      "url": "https://jwgo.github.io/sunsucad/",
+      "name": "순수CAD",
+      "inLanguage": "ko",
+      "publisher": {"@id": "https://jwgo.github.io/sunsucad/#org"}
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://jwgo.github.io/sunsucad/#app",
+      "name": "순수CAD",
+      "alternateName": "Sunsu CAD",
+      "description": "DWG, DXF 도면을 열어 보고, 길이와 면적을 재고, 고치는 무료 안드로이드 캐드 앱. 광고, 유료 결제, 회원 가입이 없고 인터넷 접근 권한이 없습니다.",
+      "operatingSystem": "Android",
+      "applicationCategory": "DesignApplication",
+      "inLanguage": "ko",
+      "url": "https://jwgo.github.io/sunsucad/",
+      "image": "https://jwgo.github.io/sunsucad/assets/img/icon-192.png",
+      "screenshot": "https://jwgo.github.io/sunsucad/assets/img/phone-view.jpg",
+      "downloadUrl": "https://play.google.com/store/apps/details?id=com.omnicad.app",
+      "installUrl": "https://play.google.com/store/apps/details?id=com.omnicad.app",
+      "offers": {"@type": "Offer", "price": "0", "priceCurrency": "KRW"},
+      "publisher": {"@id": "https://jwgo.github.io/sunsucad/#org"},
+      "featureList": "DWG, DXF, DWT, DWS 도면 열기, DGN(V7), DWF, PDF 보기, 길이와 면적 측정, 마크업, DWG와 DXF 편집과 저장, PDF와 그림 내보내기, 3D 보기"
+    },
+    {
+      "@type": "FAQPage",
+      "@id": "https://jwgo.github.io/sunsucad/#faq",
+      "mainEntity": [
+        {"@type": "Question", "name": "정말 무료인가요?", "acceptedAnswer": {"@type": "Answer", "text": "네, 무료입니다. 광고도, 유료 결제나 구독도 없고 회원 가입도 필요 없습니다. 길이와 면적 재기, 편집, PDF 내보내기도 따로 값을 받지 않습니다."}},
+        {"@type": "Question", "name": "어떤 도면 파일을 열 수 있나요?", "acceptedAnswer": {"@type": "Answer", "text": "DWG 파일은 R11부터 2018 형식까지, DXF 파일은 텍스트와 바이너리 모두 엽니다. DWT, DWS 파일과 압축(zip) 파일 안의 도면도 열 수 있습니다. DGN(V7), DWF 파일과 PDF는 보기 전용으로 엽니다."}},
+        {"@type": "Question", "name": "도면을 고칠 수도 있나요?", "acceptedAnswer": {"@type": "Answer", "text": "네. 선, 폴리선, 원, 호, 직사각형, 타원, 스플라인, 문자, 해치를 그리고, 이동, 복사, 회전, 축척, 대칭, 간격띄우기, 자르기, 연장, 모깎기, 모따기로 고칠 수 있습니다. 치수와 지시선을 넣고 도면층을 만들거나 바꿀 수 있으며, 명령 줄에 L, C, REC 같은 명령 별칭을 입력해도 됩니다. 저장은 DWG와 DXF로, 2000부터 2018까지의 버전을 고를 수 있습니다."}},
+        {"@type": "Question", "name": "인터넷이 없어도 쓸 수 있나요?", "acceptedAnswer": {"@type": "Answer", "text": "네. 도면을 열고, 재고, 고치고, 저장하는 일을 모두 기기 안에서 합니다. 순수CAD에는 인터넷 접근 권한이 없어서 도면이 휴대폰 밖으로 나가지 않습니다."}},
+        {"@type": "Question", "name": "저장하면 원래 도면의 내용이 빠지지는 않나요?", "acceptedAnswer": {"@type": "Answer", "text": "편집한 도면은 원래 파일에 쓸 수 있고 저장해도 잃는 내용이 없을 때만 원래 파일에 저장합니다. 그렇지 않으면 그 형식과 버전에서 무엇이 달라지는지 먼저 알려 드리고 다른 이름으로 저장하도록 안내하며, 원래 파일에 덮어쓰는 것은 직접 고르신 경우에만 합니다. 마크업은 도면 파일을 바꾸지 않고 기기에 따로 보관합니다."}},
+        {"@type": "Question", "name": "아이폰에서도 쓸 수 있나요?", "acceptedAnswer": {"@type": "Answer", "text": "지금은 안드로이드에서만 쓸 수 있습니다. Android 8.0 이상 휴대폰, 폴더블, 태블릿에서 Google Play로 받으실 수 있습니다."}},
+        {"@type": "Question", "name": "불편한 점은 어디로 알려 드리면 되나요?", "acceptedAnswer": {"@type": "Answer", "text": "supasoft@naver.com으로 보내 주세요. 보내 주신 내용은 읽고 앱을 다듬는 데 쓰겠습니다."}}
+      ]
+    }
+  ]
+}
+</script>
+
 <style>
-  :root {
-    --bg: #fafbfc; --fg: #1b1e23; --muted: #555d6b; --line: #d9dde4; --accent: #1d4e6e;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg: #111417; --fg: #e3e7ec; --muted: #a7afbb; --line: #2c3138; --accent: #9cc8e6; }
-  }
-  * { box-sizing: border-box; }
-  html { -webkit-text-size-adjust: 100%; }
-  body {
-    margin: 0; background: var(--bg); color: var(--fg);
-    font-family: system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Segoe UI", Roboto, sans-serif;
-    line-height: 1.7; font-size: 16px;
-  }
-  main { max-width: 760px; margin: 0 auto; padding: 32px 16px 64px; }
-  nav { font-size: 14px; color: var(--muted); margin-bottom: 24px; }
-  nav a { color: var(--accent); }
-  h1 { font-size: 1.6rem; line-height: 1.3; margin: 0 0 4px; color: var(--accent); }
-  h2 { font-size: 1.1rem; margin: 28px 0 6px; }
-  p, ul { margin: 6px 0 10px; }
-  ul { padding-left: 1.3em; }
-  li { margin: 2px 0; }
-  .date { color: var(--muted); font-size: 14px; margin-bottom: 18px; }
-  .lead { font-weight: 600; }
-  hr { border: 0; border-top: 1px solid var(--line); margin: 48px 0; }
-  section[lang="en"] { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+@font-face{font-family:"Sunsu Web";font-weight:400;font-style:normal;font-display:swap;src:url("assets/fonts/sunsu-web-400.woff2") format("woff2")}
+@font-face{font-family:"Sunsu Web";font-weight:600;font-style:normal;font-display:swap;src:url("assets/fonts/sunsu-web-600.woff2") format("woff2")}
+@font-face{font-family:"Sunsu Web";font-weight:700;font-style:normal;font-display:swap;src:url("assets/fonts/sunsu-web-700.woff2") format("woff2")}
+:root{
+  --ink:#111C33; --ink-2:#333C51; --muted:#586174; --line:#E2E6EE; --line-2:#CDD3DE;
+  --paper:#FFFFFF; --paper-2:#F4F6F9; --blue:#1B64F2; --blue-d:#1450C8; --tint:#EAF1FE;
+  --night:#111C33; --night-ink:#E9EDF5; --night-muted:#A9B3C6; --night-line:rgba(255,255,255,.14); --night-accent:#7EB0FF;
+  --bezel:#0E1422;
+  --sans:"Sunsu Web","Pretendard","Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --pad:22px; --maxw:1160px;
+}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+body{margin:0;background:var(--paper);color:var(--ink-2);font-family:var(--sans);font-size:18px;line-height:1.75;
+  word-break:keep-all;overflow-wrap:break-word;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+img{display:block;max-width:100%;height:auto}
+a{color:var(--blue);text-underline-offset:.2em;text-decoration-thickness:1px}
+a:hover{color:var(--blue-d)}
+:focus-visible{outline:3px solid var(--blue);outline-offset:3px;border-radius:6px}
+h1,h2,h3{color:var(--ink);margin:0;font-weight:700;letter-spacing:-.03em;text-wrap:balance}
+p{margin:0 0 1em;text-wrap:pretty}
+.ph{display:inline-block}
+.wrap{max-width:var(--maxw);margin:0 auto;padding:0 var(--pad)}
+.skip{position:absolute;left:12px;top:-60px;background:var(--ink);color:#fff;padding:10px 16px;border-radius:8px;z-index:10;text-decoration:none}
+.skip:focus{top:12px}
+
+/* header */
+.top{display:flex;align-items:center;justify-content:space-between;padding-top:14px;padding-bottom:14px}
+.top .brand{display:block;margin-left:-8px}
+.top .brand img{height:52px;width:auto;max-width:none}
+.top .get{display:inline-flex;align-items:center;min-height:48px;font-size:15px;font-weight:600;color:var(--ink);text-decoration:none;padding:0 16px;border:1px solid var(--line-2);border-radius:999px;line-height:1.2}
+.top .get:hover{border-color:var(--ink)}
+.topnav{display:flex;align-items:center;gap:6px}
+.top .pp{display:inline-flex;align-items:center;min-height:48px;padding:0 8px;font-size:14px;color:var(--muted);text-decoration:none}
+.top .pp:hover{color:var(--ink);text-decoration:underline}
+@media (max-width:359px){.top .pp{display:none}}
+
+/* buttons */
+.btn{display:inline-flex;align-items:center;gap:10px;min-height:58px;padding:0 26px;border-radius:14px;background:var(--blue);color:#fff;
+  font-size:18px;font-weight:700;text-decoration:none;letter-spacing:-.01em;transition:background .15s}
+.btn:hover{background:var(--blue-d);color:#fff}
+.btn svg{flex:none}
+
+/* section scaffolding */
+section{padding:72px 0}
+.label{display:flex;align-items:baseline;gap:12px;margin:0 0 18px;font-size:15px;font-weight:600;color:var(--muted);letter-spacing:0}
+.label b{font-variant-numeric:tabular-nums;color:var(--blue);font-weight:700}
+.h2{font-size:30px;line-height:1.3}
+.lead{font-size:19px;color:var(--ink-2)}
+
+/* hero */
+.hero{padding:20px 0 64px}
+.hero .eyebrow{display:inline-block;font-size:15px;font-weight:600;color:var(--blue-d);margin:8px 0 16px;padding:6px 12px;background:var(--tint);border-radius:8px;line-height:1.5}
+.hero h1{font-size:38px;line-height:1.24;letter-spacing:-.04em}
+.hero .lead{margin:22px 0 28px;max-width:34em}
+.hero .note{margin:14px 0 0;font-size:15px;color:var(--muted)}
+.hero-media{margin:44px 0 0}
+.hero-media figcaption{margin-top:14px;font-size:15px;color:var(--muted);line-height:1.5}
+
+/* story */
+.story{border-top:1px solid var(--line)}
+.story .h2{margin-bottom:26px}
+.story .body p{font-size:18px}
+.quote{margin:36px 0;padding:26px 0 0;border-top:2px solid var(--ink);font-size:26px;line-height:1.45;font-weight:700;color:var(--ink);letter-spacing:-.03em}
+.sign{margin-top:28px;font-size:16px;color:var(--muted)}
+
+/* features */
+.features{background:var(--paper-2)}
+.features .lead{max-width:36em}
+.gallery{display:flex;gap:18px;scroll-padding:0 var(--pad);margin:40px calc(-1 * var(--pad)) 0;padding:6px var(--pad) 28px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:thin;-webkit-overflow-scrolling:touch}
+.gallery figure{flex:0 0 62%;max-width:250px;margin:0;scroll-snap-align:start}
+.gallery figcaption{margin-top:14px;font-size:16px;font-weight:600;color:var(--ink);line-height:1.4}
+.gallery figcaption span{display:block;font-weight:400;color:var(--muted);font-size:15px;margin-top:2px}
+.phone{padding:6px;border-radius:30px;background:var(--bezel);box-shadow:0 24px 40px -22px rgba(17,28,51,.45)}
+.phone img{border-radius:24px;width:100%;aspect-ratio:480/694;background:#fff}
+.specs{margin-top:44px;border-top:1px solid var(--line-2)}
+.spec{padding:22px 0;border-bottom:1px solid var(--line-2)}
+.spec h3{font-size:20px;line-height:1.4}
+.spec h3 small{font-size:15px;font-weight:600;color:var(--muted);letter-spacing:0;margin-left:6px}
+.spec p{margin:8px 0 0;font-size:17px}
+.formats{margin-top:40px}
+.formats h3{font-size:17px;margin-bottom:14px}
+.tokens{display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:0;list-style:none}
+.tokens li{font-size:15px;font-weight:600;letter-spacing:.02em;color:var(--ink);background:var(--paper);border:1px solid var(--line-2);border-radius:8px;padding:5px 10px;line-height:1.4}
+.formats p{margin-top:14px;font-size:15px;color:var(--muted)}
+.rows{margin-top:64px;display:grid;gap:52px}
+.row h3{font-size:24px;line-height:1.35;margin-bottom:12px}
+.row p{margin:0}
+.tablet{padding:8px;border-radius:22px;background:var(--bezel);box-shadow:0 30px 50px -28px rgba(17,28,51,.5)}
+.tablet img{border-radius:15px;width:100%;aspect-ratio:1440/630;background:#fff}
+.rows .tablet{margin-top:26px}
+.row-shot{display:flex;gap:18px;align-items:flex-start}
+.row-shot .phone{flex:0 0 46%;max-width:230px}
+.row-shot h3{font-size:20px;line-height:1.4;margin-bottom:10px}
+.row-shot p{font-size:17px;margin:0}
+.gap{margin-top:22px}
+
+/* privacy */
+.privacy{background:var(--night);color:var(--night-ink)}
+.privacy .label{color:var(--night-muted)}
+.privacy .label b{color:var(--night-accent)}
+.privacy .h2{color:#fff}
+.privacy p{color:var(--night-ink)}
+.privacy a{color:var(--night-accent)}
+.privacy a:hover{color:#fff}
+.nolist{margin:36px 0 28px;border-top:1px solid var(--night-line)}
+.nolist caption{text-align:left;font-size:15px;font-weight:600;color:var(--night-muted);padding-bottom:12px;caption-side:top}
+.nolist{width:100%;border-collapse:collapse}
+.nolist th,.nolist td{padding:17px 0;border-bottom:1px solid var(--night-line);font-size:18px;line-height:1.4;text-align:left}
+.nolist th{font-weight:400;color:var(--night-ink)}
+.nolist td{text-align:right;font-weight:700;color:var(--night-accent);white-space:nowrap}
+.more{display:inline-flex;align-items:center;min-height:48px;font-weight:600;text-decoration:none}
+.more::after{content:" \2192"}
+
+/* open source */
+.engines{width:100%;border-collapse:collapse;margin:30px 0 14px;font-size:16px;line-height:1.45}
+.engines caption{text-align:left;font-size:17px;font-weight:700;color:var(--ink);padding-bottom:12px}
+.engines th,.engines td{text-align:left;padding:13px 10px 13px 0;border-bottom:1px solid var(--line);vertical-align:top}
+.engines thead th{font-size:14px;font-weight:600;color:var(--muted);border-bottom:1px solid var(--line-2)}
+.engines tbody th{font-weight:600;color:var(--ink)}
+.engines td a{font-weight:600}
+.engines .repo{display:block;font-size:14px;color:var(--muted)}
+.fine{font-size:15px;color:var(--muted);line-height:1.65}
+.give{margin-top:56px}
+.give h3{font-size:24px;line-height:1.35;margin-bottom:12px}
+.contribs{list-style:none;margin:26px 0 22px;padding:0;border-top:1px solid var(--line)}
+.contribs li{padding:16px 0;border-bottom:1px solid var(--line);font-size:17px;line-height:1.6}
+.contribs .who{display:block;font-size:14px;font-weight:600;color:var(--muted);margin-bottom:4px}
+.tag{display:inline-block;font-size:13px;font-weight:700;line-height:1;padding:5px 7px 4px;border-radius:6px;margin-right:8px;vertical-align:2px}
+.tag.ok{background:var(--tint);color:var(--blue-d)}
+.tag.re{background:#EEF0F4;color:var(--ink-2)}
+
+/* faq */
+.faq{border-top:1px solid var(--line)}
+.qa{border-top:1px solid var(--line-2);margin-top:30px}
+.qa details{border-bottom:1px solid var(--line-2)}
+.qa summary{list-style:none;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:16px;padding:20px 0;font-size:19px;font-weight:600;color:var(--ink);line-height:1.45;min-height:60px}
+.qa summary::-webkit-details-marker{display:none}
+.qa summary::after{content:"";flex:none;width:12px;height:12px;border-right:2px solid var(--ink);border-bottom:2px solid var(--ink);transform:rotate(45deg) translate(-3px,-3px);transition:transform .2s}
+.qa details[open] summary::after{transform:rotate(225deg) translate(-3px,-3px)}
+.qa details p{margin:0 0 22px;max-width:40em}
+
+/* closing */
+.closing{background:var(--paper-2)}
+.closing .h2{max-width:18em;margin-bottom:28px}
+
+/* footer */
+footer{padding:48px 0 56px;font-size:15px;line-height:1.7;color:var(--muted);border-top:1px solid var(--line)}
+footer .org{font-size:16px;color:var(--ink-2);margin-bottom:6px}
+footer .org b{color:var(--ink)}
+footer nav{display:flex;flex-wrap:wrap;gap:0 24px;margin:8px 0 20px}
+footer nav a{display:inline-flex;align-items:center;min-height:48px;color:var(--ink);font-weight:600}
+footer .tm{font-size:13px;line-height:1.7;color:var(--muted);max-width:56em}
+footer .tm p{margin:0 0 6px}
+
+@media (min-width:720px){
+  :root{--pad:40px}
+  body{font-size:19px}
+  section{padding:104px 0}
+  .h2{font-size:40px;line-height:1.25}
+  .hero h1{font-size:52px}
+  .gallery{display:grid;grid-template-columns:repeat(5,1fr);gap:22px;overflow:visible;margin:56px 0 0;padding:0 0 40px}
+  .gallery figure{max-width:none}
+  .gallery figure:nth-child(even){transform:translateY(44px)}
+  .specs{display:grid;grid-template-columns:1fr 1fr;column-gap:48px;margin-top:84px}
+  .rows{grid-template-columns:5fr 7fr;align-items:center;gap:40px 64px}
+  .rows .tablet,.rows .row-shot{margin-top:0}
+  .quote{font-size:32px}
+}
+@media (min-width:1024px){
+  .hero{padding:36px 0 112px}
+  .hero .grid{display:grid;grid-template-columns:1fr 1fr;gap:56px;align-items:center}
+  .hero h1{font-size:54px;line-height:1.2}
+  .hero-media{margin:0}
+  .story .grid,.privacy .grid,.oss .grid{display:grid;grid-template-columns:4fr 7fr;gap:64px}
+  .story .grid>div:first-child,.privacy .grid>div:first-child,.oss .grid>div:first-child,.faq .grid>div:first-child{position:sticky;top:40px;align-self:start}
+  .privacy .nolist{margin-top:8px}
+  .faq .grid{display:grid;grid-template-columns:4fr 7fr;gap:64px}
+  .faq .qa{margin-top:0}
+  .closing .grid{display:flex;justify-content:space-between;align-items:flex-end;gap:40px}
+  .closing .h2{margin-bottom:0}
+}
 </style>
 </head>
 <body>
-<main>
-<nav><a href="#ko">한국어</a> · <a href="#en">English</a></nav>
+<a class="skip" href="#main">본문으로 건너뛰기</a>
 
-<section id="ko" lang="ko">
-<h1>순수CAD 개인정보처리방침</h1>
-<p class="date">시행일: 2026년 12월 5일</p>
-<p class="lead">순수CAD(이하 "앱")는 사용자의 개인정보를 수집하지 않습니다.</p>
-<h2>1. 수집하는 개인정보</h2>
-<p>없습니다. 앱은 이름, 연락처, 계정, 기기 식별자, 위치, 사용 기록 등 어떤 개인정보도 수집하거나 기기 밖으로 전송하지 않습니다. 회원 가입이나 로그인도 없습니다. 앱이 편의 기능을 위해 기기 안에만 보관하는 정보는 3항에 적었습니다.</p>
-<h2>2. 인터넷 연결</h2>
-<p>앱에는 인터넷 접근 권한이 없습니다. 사용자가 여는 도면과 그 내용은 기기 밖으로 전송되지 않습니다.</p>
-<h2>3. 기기에 저장되는 정보</h2>
-<p>앱의 편의 기능을 위해 아래 정보가 사용자의 기기 안, 앱 전용 저장 공간에만 저장됩니다. 이 정보는 개발자를 포함한 누구에게도 전송되지 않습니다.</p>
-<ul>
-  <li>최근 연 도면 목록(파일 이름, 열어 온 위치, 연 시각)과 즐겨찾기 표시</li>
-  <li>앱에서 연 도면, PDF, 압축 파일 속 도면의 사본 (원래 위치에 다시 접근할 수 없어도 다시 열 수 있도록 보관합니다)</li>
-  <li>'폴더 접근 허용'을 눌렀을 때 도면 사본 옆에 복사하는 외부 참조, 그림, 글꼴 파일</li>
-  <li>홈 화면에 표시하는 도면 미리 보기 그림</li>
-  <li>도면별 마크업(메모 내용 포함)과 마지막으로 본 배치, 확대 위치, 그리고 이를 도면과 다시 연결하기 위한 파일 이름과 열어 온 위치</li>
-  <li>마크업 메모에 붙인 사진(긴 변 1,600픽셀 이하로 줄인 사본)과 오디오 파일</li>
-  <li>'글꼴 가져오기'로 가져온 글꼴 파일과 글꼴 매핑 설정</li>
-  <li>가져온 플롯 스타일 파일(CTB, STB)</li>
-  <li>편집 중 앱이 갑자기 종료될 때를 대비해 임시로 보관하는, 아직 저장하지 않은 도면 사본 (저장하거나 변경 내용을 버리면 지워집니다)</li>
-  <li>내보내기, 공유, 인쇄를 위해 잠시 만드는 파일 (앱의 임시 저장 공간에 있으며, 기기 공간이 부족하면 시스템이 지울 수 있습니다)</li>
-  <li>앱 설정 (배경색, 선가중치 표시, 측정 단위와 스냅, 편집 스냅과 직교 설정, 최근 사용한 명령, 화면 플롯 스타일)</li>
-</ul>
-<p>최근 목록에서 도면을 지우면 앱이 보관한 그 도면의 사본, 사본 옆에 복사한 외부 참조, 그림, 글꼴 파일과 함께 그 도면의 마크업과 마지막 화면 위치 기록도 지워집니다. 같은 도면을 다른 위치에서 연 기록이 따로 남아 있으면 그 마크업 기록은 남깁니다. 최근 목록은 즐겨찾기를 빼고 12개까지 보관하며, 목록에서 밀려난 도면의 사본은 지워집니다. 이때 마크업과 마지막 화면 위치는 같은 도면을 다시 열 때 쓰도록 남아 있으며, 마크업은 마크업 목록에서 지울 수 있습니다. PDF 사본은 최근 목록에 나오지 않아 목록에서 지울 수 없습니다.</p>
-<p>메모에 붙인 사진과 오디오 파일은 그 메모가 있는 동안만 보관합니다. 메모를 지우면 그 사진과 오디오 파일도 앱 저장 공간에서 지워집니다. 다만 지운 메모는 실행 취소로 되살릴 수 있으므로, 도면을 닫거나 실행 취소 기록이 지나가서 되살릴 수 없게 된 뒤 앱이 마크업을 다음에 저장할 때 지워집니다. 메모에 붙이려고 가져왔지만 어느 메모에도 붙이지 않은 파일은, 앱을 다시 실행한 뒤 마크업을 저장할 때 지워집니다. 앱을 삭제하거나 기기 설정에서 앱 데이터를 지우면 위 정보는 한꺼번에 모두 삭제됩니다.</p>
-<h2>4. 파일 접근</h2>
-<p>앱은 사용자가 시스템 파일 선택 화면에서 직접 고르거나 다른 앱에서 '열기', '공유'로 전달한 파일에만 접근합니다. 외부 참조나 그림을 찾기 위해 사용자가 '폴더 접근 허용'으로 고른 폴더는 읽기만 하며, 도면이 가리키는 파일만 복사합니다. 사용자가 허용한 파일과 폴더의 접근 권한은 Android가 기억하며, 앱을 삭제하면 없어집니다.</p>
-<p>편집한 도면을 저장할 때, 원래 파일에 쓸 수 있고 저장해도 잃는 내용이 없을 때만 원래 파일에 저장합니다. 그렇지 않으면 무엇이 달라지는지 먼저 알려 드리고 다른 이름으로 저장하도록 안내하며, 원래 파일에 덮어쓰는 것은 사용자가 직접 고른 경우에만 합니다.</p>
-<p>앱은 카메라, 마이크, 위치, 연락처, 저장공간 권한을 사용하지 않습니다. 메모에 붙이는 사진은 기기의 카메라 앱이나 사진 선택 화면에서, 오디오는 사용자가 고른 파일이나 기기의 녹음 앱에서 넘겨받습니다.</p>
-<h2>5. 제3자 제공 및 처리 위탁</h2>
-<p>없습니다. 앱에는 광고, 분석, 충돌 보고 등 외부로 정보를 보내는 도구가 들어 있지 않습니다. 사용자가 '공유'나 '인쇄'를 고르면 그 파일은 사용자가 고른 앱이나 인쇄 서비스로 넘어가며, 이후 처리는 그 앱의 방침을 따릅니다.</p>
-<h2>6. 아동의 개인정보</h2>
-<p>앱은 누구의 개인정보도 수집하지 않으며, 아동의 개인정보도 수집하지 않습니다.</p>
-<h2>7. 방침의 변경</h2>
-<p>이 방침이 바뀌면 이 문서에 변경 내용과 시행일을 고쳐 알립니다.</p>
-<h2>8. 문의</h2>
-<ul>
-  <li>운영자: 순수소프트</li>
-  <li>연락처: supasoft@naver.com</li>
-</ul>
+<header class="wrap top">
+  <a class="brand" href="./" aria-label="순수CAD 처음으로"><img src="assets/img/lockup.svg" width="124" height="52" alt="순수CAD"></a>
+  <nav class="topnav" aria-label="머리글">
+    <a class="pp" href="privacy.html">개인정보처리방침</a>
+    <a class="get" href="https://play.google.com/store/apps/details?id=com.omnicad.app&amp;referrer=utm_source%3Dsite%26utm_medium%3Dlanding%26utm_campaign%3Dlanding" rel="noopener">무료로 받기</a>
+  </nav>
+</header>
+
+<main id="main">
+
+<section class="hero" aria-labelledby="hero-title">
+  <div class="wrap grid">
+    <div>
+      <p class="eyebrow">광고 없는 무료 CAD 앱</p>
+      <h1 id="hero-title"><span class="ph">도면 한 장 확인하는 데</span> <span class="ph">광고를 볼 필요는</span> <span class="ph">없습니다</span></h1>
+      <p class="lead">순수CAD는 DWG, DXF 도면을 휴대폰과 태블릿에서 열어 보고, 길이와 면적을 재고, 고치는 무료 캐드 앱입니다. 광고도, 유료 결제도, 회원 가입도 없습니다.</p>
+      <a class="btn" href="https://play.google.com/store/apps/details?id=com.omnicad.app&amp;referrer=utm_source%3Dsite%26utm_medium%3Dlanding%26utm_campaign%3Dlanding" rel="noopener">
+        <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v10m0 0-4-4m4 4 4-4M3.5 15.5h13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Google Play에서 받기</a>
+      <p class="note">Android 8.0 이상 휴대폰, 폴더블, 태블릿에서 쓸 수 있습니다.</p>
+    </div>
+    <figure class="hero-media">
+      <div class="tablet"><picture>
+        <source type="image/webp" srcset="assets/img/tablet-info-800.webp 800w, assets/img/tablet-info-1440.webp 1440w" sizes="(min-width:1024px) 620px, 92vw">
+        <img src="assets/img/tablet-info-800.jpg" srcset="assets/img/tablet-info-800.jpg 800w, assets/img/tablet-info-1440.jpg 1440w" sizes="(min-width:1024px) 620px, 92vw" width="1440" height="630" fetchpriority="high" decoding="async" alt="태블릿 가로 화면에서 아파트 평면도를 연 모습. 바깥 벽 폴리선을 눌러 왼쪽 특성 패널에 도면층, 선가중치, 길이, 면적이 보입니다.">
+      </picture></div>
+      <figcaption>태블릿에서는 특성 패널을 도면 옆에 놓고 봅니다.</figcaption>
+    </figure>
+  </div>
 </section>
 
-<hr>
-
-<section id="en" lang="en">
-<h1>Sunsu CAD Privacy Policy</h1>
-<p class="date">Effective date: 5 December 2026</p>
-<p class="lead">Sunsu CAD ("the app") does not collect personal information.</p>
-<h2>1. Information we collect</h2>
-<p>None. The app does not collect, or send off the device, names, contact details, accounts, device identifiers, location, usage records or any other personal information. There is no sign-up or log-in. What the app keeps on the device itself for convenience is listed in section 3.</p>
-<h2>2. Internet access</h2>
-<p>The app has no internet permission. The drawings you open, and their contents, never leave your device.</p>
-<h2>3. Information kept on your device</h2>
-<p>For convenience features, the following is kept only in the app's private storage on your device. It is not sent to anyone, including the developer.</p>
-<ul>
-  <li>The list of recently opened drawings (file name, where it was opened from, when) and their favourite marks</li>
-  <li>Copies of the drawings, PDFs and zipped drawings you open in the app (kept so they can be reopened even when the original location is no longer reachable)</li>
-  <li>Xrefs, images and font files copied beside a drawing's copy when you use "Grant folder access"</li>
-  <li>Drawing preview pictures shown on the home screen</li>
-  <li>Each drawing's markups (including note text) and the layout and zoom you last viewed, with the file name and source location used to match them to the drawing again</li>
-  <li>Photos attached to markup notes (a copy reduced to at most 1,600 pixels on the long side) and attached audio files</li>
-  <li>Font files you add with "Import fonts", and your font mapping</li>
-  <li>Plot style files (CTB, STB) you import</li>
-  <li>An unsaved copy of a drawing you are editing, kept temporarily in case the app closes unexpectedly (deleted when you save or discard the changes)</li>
-  <li>Files made briefly for exporting, sharing or printing (in the app's temporary storage, which the system may clear when space runs low)</li>
-  <li>App settings (background colour, lineweight display, measuring units and snaps, editing snaps and ortho, recently used commands, on-screen plot style)</li>
-</ul>
-<p>Removing a drawing from the recent list deletes the app's copy of it, the xrefs, images and fonts copied beside it, and the drawing's markups and last view record. The markups are kept if the same drawing opened from another location still leads to the same record. The recent list keeps up to 12 drawings besides favourites; copies of drawings that drop off the list are deleted. The markups and last view of those drawings stay so they are there when you open the same drawing again; you can delete markups from the markup list. PDF copies are not in the recent list, so they cannot be removed there.</p>
-<p>A photo or audio file attached to a note is kept only as long as that note exists. When you delete a note, its photo and audio file are deleted from the app's storage too. Because a deleted note can be brought back with Undo, they are deleted the next time the app saves markups after Undo can no longer bring the note back (once you close the drawing or the undo history has moved past it). A file that was imported for a note but never attached to any note is deleted the next time markups are saved after the app is restarted. Uninstalling the app, or clearing its data in the device settings, deletes all of the above at once.</p>
-<h2>4. File access</h2>
-<p>The app reads only the files you pick in the system file picker or that another app hands to it with "Open with" or "Share". A folder you choose with "Grant folder access" (to find xrefs and images) is only read, and only the files the drawing refers to are copied. Android remembers the access you granted to files and folders; it ends when the app is uninstalled.</p>
-<p>When you save an edited drawing, the app writes back to the original file only when it may write there and nothing would be lost. Otherwise it first tells you what would change and offers to save under another name; it overwrites the original only if you choose to.</p>
-<p>The app does not use the camera, microphone, location, contacts or storage permissions. Photos for notes come from your camera app or the photo picker; audio comes from a file you choose or from your recorder app.</p>
-<h2>5. Sharing with third parties</h2>
-<p>None. The app contains no advertising, analytics or crash-reporting tools that send information elsewhere. When you choose Share or Print, the file goes to the app or print service you pick, and that app's own policy applies from then on.</p>
-<h2>6. Children</h2>
-<p>The app collects no personal information from anyone, including children.</p>
-<h2>7. Changes to this policy</h2>
-<p>If this policy changes, this document will be updated with the change and its effective date.</p>
-<h2>8. Contact</h2>
-<ul>
-  <li>Operator: Sunsu Soft</li>
-  <li>Contact: supasoft@naver.com</li>
-</ul>
+<section class="story" id="story" aria-labelledby="story-title">
+  <div class="wrap grid">
+    <div>
+      <p class="label"><b>01</b> 만든 이유</p>
+      <h2 class="h2" id="story-title">왜 무료인가요?</h2>
+    </div>
+    <div class="body">
+      <p>현장에 나가 있거나 이동하는 중에 도면을 확인해야 할 때가 있습니다.</p>
+      <p>도면을 열고, 길이를 재고, 고칠 곳을 표시하는 일은 매일 하는 기본 업무입니다. 여기에 광고를 붙이거나 기능마다 값을 매길 이유가 없다고 생각했습니다.</p>
+      <p>그래서 직접 만들었습니다. 광고가 없고, 유료 결제도 없고, 회원 가입도 없습니다.</p>
+      <p class="quote">앞으로도 광고나 유료 구독은 절대 넣지 않겠습니다. 약속드립니다.</p>
+      <p class="sign">순수CAD를 만든 순수소프트</p>
+    </div>
+  </div>
 </section>
+
+<section class="features" id="features" aria-labelledby="features-title">
+  <div class="wrap">
+    <p class="label"><b>02</b> 할 수 있는 일</p>
+    <h2 class="h2" id="features-title"><span class="ph">무료 DWG 뷰어로</span> <span class="ph">보고, 재고, 고칩니다</span></h2>
+    <p class="lead gap">캐드 도면 보기부터 측정, 마크업, 간단한 수정과 PDF 출력까지 앱 하나로 합니다. 기능마다 결제 창이 뜨지 않습니다.</p>
+
+    <div class="gallery">
+      <figure>
+        <div class="phone"><picture><source srcset="assets/img/phone-view.webp" type="image/webp"><img src="assets/img/phone-view.jpg" width="480" height="694" loading="lazy" decoding="async" alt="아파트 평면도를 연 화면. 거실과 식당, 침실, 욕실의 한글 이름과 면적이 보이고, 아래에 모형과 배치 탭이 있습니다."></picture></div>
+        <figcaption>도면 보기<span>한글 문자와 선가중치</span></figcaption>
+      </figure>
+      <figure>
+        <div class="phone"><picture><source srcset="assets/img/phone-measure.webp" type="image/webp"><img src="assets/img/phone-measure.jpg" width="480" height="694" loading="lazy" decoding="async" alt="거실 네 모서리를 끝점 스냅으로 찍어 면적 15.00 제곱미터, 둘레 16.00 미터를 잰 화면."></picture></div>
+        <figcaption>측정<span>면적과 둘레</span></figcaption>
+      </figure>
+      <figure>
+        <div class="phone"><picture><source srcset="assets/img/phone-markup.webp" type="image/webp"><img src="assets/img/phone-markup.jpg" width="480" height="694" loading="lazy" decoding="async" alt="욕실 둘레에 빨간 구름형 리비전을 그리고, 창 사진을 붙인 '창호 확인' 메모를 남긴 마크업 화면."></picture></div>
+        <figcaption>마크업<span>구름형 리비전과 사진 메모</span></figcaption>
+      </figure>
+      <figure>
+        <div class="phone"><picture><source srcset="assets/img/phone-edit.webp" type="image/webp"><img src="assets/img/phone-edit.jpg" width="480" height="694" loading="lazy" decoding="async" alt="선 명령으로 두 번째 점을 지정하는 편집 화면. 모서리에 끝점 표시와 돋보기가 뜨고 아래에 명령 줄이 있습니다."></picture></div>
+        <figcaption>편집<span>객체 스냅과 돋보기</span></figcaption>
+      </figure>
+      <figure>
+        <div class="phone"><picture><source srcset="assets/img/phone-pdf.webp" type="image/webp"><img src="assets/img/phone-pdf.jpg" width="480" height="694" loading="lazy" decoding="async" alt="PDF 도면에서 5000 치수로 축척을 1:50으로 맞춘 뒤 거실 면적 14.983 제곱미터를 잰 화면."></picture></div>
+        <figcaption>PDF 도면<span>축척을 맞춰 면적 재기</span></figcaption>
+      </figure>
+    </div>
+
+    <div class="specs">
+      <div class="spec"><h3>도면 보기 <small>DWG 뷰어, DXF 뷰어</small></h3><p>모형과 배치, 뷰포트, 해치, 그림, 선가중치 표시. 한글 SHX 빅폰트와 트루타입 글꼴, 글꼴 가져오기와 글꼴 매핑. 도면층 켜기와 끄기, 동결, 이 도면층만 보기. 도면 속 문자 검색, 객체 정보와 블록 속성 보기. 도면을 4개까지 열어 두고 바꿔 봅니다.</p></div>
+      <div class="spec"><h3>측정</h3><p>거리, 연속 길이, 면적, 각도, 반지름, 지름, 호 길이, 좌표. 끝점, 중간점, 중심, 교차점 같은 객체 스냅과 3배 돋보기. mm, cm, m, 인치, 피트와 인치 단위. 측정 결과는 목록으로 모아 CSV나 텍스트로 공유합니다.</p></div>
+      <div class="spec"><h3>마크업</h3><p>펜, 화살표, 사각형, 구름형 리비전, 메모, 치수 표시. 메모에 사진과 오디오 파일을 붙이고, 마크업을 넣은 PDF와 PNG로 내보냅니다. 마크업은 도면 파일을 바꾸지 않고 이 기기에 따로 보관합니다.</p></div>
+      <div class="spec"><h3>DWG, DXF 편집</h3><p>선, 폴리선, 원, 호, 직사각형, 타원, 스플라인, 단일 행 문자, 여러 줄 문자, 해치. 이동, 복사, 회전, 축척, 대칭, 간격띄우기, 자르기, 연장, 모깎기, 모따기, 그립 편집. 치수와 지시선, 다중 지시선. 객체 스냅, 직교 모드, 극좌표 추적, 실행 취소와 다시 실행.</p></div>
+      <div class="spec"><h3>출력</h3><p>용지 크기와 축척(1:100 등)을 지정한 벡터 PDF, PNG와 JPG 그림. 흑백, 회색조, CTB와 STB 플롯 스타일을 적용하고, 다른 앱으로 공유합니다.</p></div>
+      <div class="spec"><h3>3D 보기</h3><p>3D 도면을 돌려 보고 와이어프레임, 숨김, 음영처리로 바꿔 봅니다.</p></div>
+      <div class="spec formats">
+        <h3>열 수 있는 파일</h3>
+        <ul class="tokens">
+          <li>DWG</li><li>DXF</li><li>DWT</li><li>DWS</li><li>DGN(V7)</li><li>DWF</li><li>PDF</li><li>ZIP</li>
+        </ul>
+        <p>DGN(V7), DWF, PDF 파일은 보기 전용입니다. ZIP은 도면이 든 압축 파일을 뜻합니다.</p>
+      </div>
+    </div>
+
+    <div class="rows">
+      <div class="row">
+        <h3>명령 줄로 하는 모바일 CAD 편집</h3>
+        <p>명령 줄에 명령 이름이나 L, C, REC, PL 같은 별칭을 입력하면 자동 완성 목록이 뜹니다. '선', '원'처럼 한국어 명령 이름도 그대로 쓸 수 있고, 상대 좌표(@x,y)와 극좌표(@거리&lt;각도)도 입력합니다. 빈 줄에서 Enter를 누르면 마지막 명령을 다시 실행합니다.</p>
+      </div>
+      <div class="row-shot">
+        <div class="phone"><picture><source srcset="assets/img/phone-xref.webp" type="image/webp"><img src="assets/img/phone-xref.jpg" width="480" height="694" loading="lazy" decoding="async" alt="압축 파일에서 연 1층 평면도. 외부 참조로 붙은 가구와 도곽이 함께 그려져 있습니다."></picture></div>
+        <div>
+          <h3>압축 파일과 외부 참조</h3>
+          <p>압축(zip) 파일 안의 도면을 열고, 외부 참조와 그림 파일은 '폴더 접근 허용'으로 함께 표시합니다.</p>
+        </div>
+      </div>
+      <div class="row">
+        <h3>태블릿과 펼친 폴더블에서도 넓게</h3>
+        <p>휴대폰, 태블릿, 펼친 폴더블 화면에 맞춰 배치를 바꿉니다. 넓은 화면에서는 도면층과 특성 패널을 도면 옆에 놓고, 3D 도면은 음영처리해 돌려 볼 수 있습니다.</p>
+      </div>
+      <div class="tablet"><picture>
+        <source type="image/webp" srcset="assets/img/tablet-3d-800.webp 800w, assets/img/tablet-3d-1440.webp 1440w" sizes="(min-width:1024px) 640px, (min-width:720px) 56vw, 92vw">
+        <img src="assets/img/tablet-3d-800.jpg" srcset="assets/img/tablet-3d-800.jpg 800w, assets/img/tablet-3d-1440.jpg 1440w" sizes="(min-width:1024px) 640px, (min-width:720px) 56vw, 92vw" width="1440" height="630" loading="lazy" decoding="async" alt="태블릿 가로 화면에서 3D 주택 모형을 음영처리로 돌려 보는 모습.">
+      </picture></div>
+    </div>
+  </div>
+</section>
+
+<section class="privacy" id="privacy" aria-labelledby="privacy-title">
+  <div class="wrap grid">
+    <div>
+      <p class="label"><b>03</b> 개인정보</p>
+      <h2 class="h2" id="privacy-title"><span class="ph">도면은 휴대폰 밖으로</span> <span class="ph">나가지 않습니다</span></h2>
+    </div>
+    <div>
+      <p class="gap">순수CAD에는 인터넷 접근 권한 자체가 없어서 도면이 앱 밖으로 나갈 일이 없습니다. 회원 가입을 받지 않고, 광고, 분석, 충돌 보고처럼 외부로 정보를 보내는 도구도 넣지 않았습니다. 카메라, 마이크, 위치, 연락처, 저장공간 권한도 쓰지 않습니다.</p>
+      <table class="nolist">
+        <caption>순수CAD에 없는 것</caption>
+        <tbody>
+          <tr><th scope="row">광고</th><td>없음</td></tr>
+          <tr><th scope="row">유료 결제와 구독</th><td>없음</td></tr>
+          <tr><th scope="row">회원 가입</th><td>없음</td></tr>
+          <tr><th scope="row">인터넷 접근 권한</th><td>없음</td></tr>
+          <tr><th scope="row">사용 기록 수집과 추적</th><td>없음</td></tr>
+        </tbody>
+      </table>
+      <a class="more" href="privacy.html">개인정보처리방침 보기</a>
+    </div>
+  </div>
+</section>
+
+<section class="oss" id="open-source" aria-labelledby="oss-title">
+  <div class="wrap grid">
+    <div>
+      <p class="label"><b>04</b> 오픈소스</p>
+      <h2 class="h2" id="oss-title"><span class="ph">공개된 CAD 엔진 위에서</span> <span class="ph">만들고, 고친 것은</span> <span class="ph">돌려보냅니다</span></h2>
+    </div>
+    <div>
+      <p class="gap">순수CAD는 여러 사람이 공개한 오픈소스 엔진을 가져와, 실제 도면에 맞게 고쳐서 만들었습니다. 들어간 구성 요소의 이름과 라이선스 전문은 앱 안 '오픈 소스 라이선스' 화면에 모두 밝혀 두었습니다.</p>
+
+      <table class="engines">
+        <caption>순수CAD에 들어간 엔진</caption>
+        <thead><tr><th scope="col">쓰임</th><th scope="col">엔진</th><th scope="col">라이선스</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">도면 엔진</th><td><a href="https://github.com/storytold/cadcraft" rel="noopener">CADCraft</a><span class="repo">storytold/cadcraft</span></td><td>MIT 또는 Apache-2.0</td></tr>
+          <tr><th scope="row">DWG 읽기와 쓰기</th><td><a href="https://github.com/storytold/acadrust" rel="noopener">acadrust</a><span class="repo">storytold/acadrust (hakanaktt/acadrust에서 갈라짐)</span></td><td>MPL-2.0</td></tr>
+          <tr><th scope="row">DGN V7 읽기</th><td><a href="https://github.com/OSGeo/gdal" rel="noopener">GDAL dgnlib</a> 일부를 옮김<span class="repo">OSGeo/gdal</span></td><td>MIT</td></tr>
+        </tbody>
+      </table>
+      <p class="fine">앱에 들어간 CADCraft와 acadrust는 원본에 순수CAD의 수정을 더한 버전이며, 고친 부분은 원작자가 아닌 저희 몫입니다. acadrust를 고친 파일은 MPL-2.0을 그대로 따르고, 수정 내용(패치 파일)은 앱 안 라이선스 화면에 함께 들어 있습니다.</p>
+
+      <div class="give">
+        <h3>가져다 쓰기만 하지 않습니다</h3>
+        <p>앱을 만들다 찾은 문제와 고친 내용은 원래 프로젝트에 돌려보냅니다. CADCraft에 보내는 수정은 <a href="https://github.com/jwgo/cadcraft" rel="noopener">jwgo/cadcraft</a> 포크에서 만듭니다. 저희는 이 프로젝트의 관리자가 아니라, 쓰는 사람으로서 조금씩 힘을 보태고 있습니다.</p>
+        <ul class="contribs">
+          <li><span class="who">CADCraft</span><span class="tag ok">반영됨</span><a href="https://github.com/storytold/cadcraft/pull/3802" rel="noopener">높이 없이 저장된 글자를 문자 스타일이나 도면의 문자 크기로 그리도록 고침</a></li>
+          <li><span class="who">CADCraft</span><span class="tag ok">반영됨</span><a href="https://github.com/storytold/cadcraft/pull/3807" rel="noopener">찾을 수 없는 외부 참조는 삽입한 자리에 그 경로를 표시</a></li>
+          <li><span class="who">CADCraft</span><span class="tag ok">반영됨</span><a href="https://github.com/storytold/cadcraft/pull/3809" rel="noopener">채우기를 끈 굵은 폴리선은 띠의 외곽선을 그리도록 고침</a></li>
+          <li><span class="who">CADCraft</span><span class="tag ok">반영됨</span><a href="https://github.com/storytold/cadcraft/pull/3806" rel="noopener">두 모서리로 저장된 직사각형 WIPEOUT이 그 영역을 가리도록 고침</a></li>
+          <li><span class="who">CADCraft</span><span class="tag ok">반영됨</span><a href="https://github.com/storytold/cadcraft/pull/3804" rel="noopener">도면 파일을 파일 크기만 한 버퍼로 한 번에 읽기</a></li>
+          <li><span class="who">CADCraft</span><span class="tag ok">반영됨</span><a href="https://github.com/storytold/cadcraft/pull/3803" rel="noopener">객체를 그릴 때마다 머리글과 선종류 이름을 복사하지 않도록 고침</a></li>
+          <li><span class="who">CADCraft</span><span class="tag ok">반영됨</span><a href="https://github.com/storytold/cadcraft/pull/4038" rel="noopener">고치지 않은 치수는 읽은 문자 위치와 측정값 그대로 저장</a></li>
+          <li><span class="who">CADCraft</span><span class="tag re">검토 중</span><a href="https://github.com/storytold/cadcraft/pulls?q=is%3Apr+is%3Aopen+author%3Ajwgo" rel="noopener">2000, 2004 버전 저장 때 다중 지시선 유지, 주석 축척을 따르는 모형 공간 선종류, SHX 문자 정렬, 플롯에서 동적 치수 구속 빼기, 이렇게 4건</a></li>
+        </ul>
+        <p class="fine">모든 기여는 <a href="https://github.com/jwgo" rel="noopener">GitHub의 jwgo</a>에서 볼 수 있습니다.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="faq" id="faq" aria-labelledby="faq-title">
+  <div class="wrap grid">
+    <div>
+      <p class="label"><b>05</b> 자주 묻는 질문</p>
+      <h2 class="h2" id="faq-title">궁금하신 점</h2>
+    </div>
+    <div class="qa">
+      <details><summary>정말 무료인가요?</summary><p>네, 무료입니다. 광고도, 유료 결제나 구독도 없고 회원 가입도 필요 없습니다. 길이와 면적 재기, 편집, PDF 내보내기도 따로 값을 받지 않습니다.</p></details>
+      <details><summary>어떤 도면 파일을 열 수 있나요?</summary><p>DWG 파일은 R11부터 2018 형식까지, DXF 파일은 텍스트와 바이너리 모두 엽니다. DWT, DWS 파일과 압축(zip) 파일 안의 도면도 열 수 있습니다. DGN(V7), DWF 파일과 PDF는 보기 전용으로 엽니다.</p></details>
+      <details><summary>도면을 고칠 수도 있나요?</summary><p>네. 선, 폴리선, 원, 호, 직사각형, 타원, 스플라인, 문자, 해치를 그리고, 이동, 복사, 회전, 축척, 대칭, 간격띄우기, 자르기, 연장, 모깎기, 모따기로 고칠 수 있습니다. 치수와 지시선을 넣고 도면층을 만들거나 바꿀 수 있으며, 명령 줄에 L, C, REC 같은 명령 별칭을 입력해도 됩니다. 저장은 DWG와 DXF로, 2000부터 2018까지의 버전을 고를 수 있습니다.</p></details>
+      <details><summary>인터넷이 없어도 쓸 수 있나요?</summary><p>네. 도면을 열고, 재고, 고치고, 저장하는 일을 모두 기기 안에서 합니다. 순수CAD에는 인터넷 접근 권한이 없어서 도면이 휴대폰 밖으로 나가지 않습니다.</p></details>
+      <details><summary>저장하면 원래 도면의 내용이 빠지지는 않나요?</summary><p>편집한 도면은 원래 파일에 쓸 수 있고 저장해도 잃는 내용이 없을 때만 원래 파일에 저장합니다. 그렇지 않으면 그 형식과 버전에서 무엇이 달라지는지 먼저 알려 드리고 다른 이름으로 저장하도록 안내하며, 원래 파일에 덮어쓰는 것은 직접 고르신 경우에만 합니다. 마크업은 도면 파일을 바꾸지 않고 기기에 따로 보관합니다.</p></details>
+      <details><summary>아이폰에서도 쓸 수 있나요?</summary><p>지금은 안드로이드에서만 쓸 수 있습니다. Android 8.0 이상 휴대폰, 폴더블, 태블릿에서 Google Play로 받으실 수 있습니다.</p></details>
+      <details><summary>불편한 점은 어디로 알려 드리면 되나요?</summary><p><a href="mailto:supasoft@naver.com">supasoft@naver.com</a>으로 보내 주세요. 보내 주신 내용은 읽고 앱을 다듬는 데 쓰겠습니다.</p></details>
+    </div>
+  </div>
+</section>
+
+<section class="closing" aria-labelledby="closing-title">
+  <div class="wrap grid">
+    <h2 class="h2" id="closing-title"><span class="ph">휴대폰에 광고 없는</span> <span class="ph">캐드 앱을 하나</span> <span class="ph">두시는 건</span> <span class="ph">어떨까요?</span></h2>
+    <div>
+      <a class="btn" href="https://play.google.com/store/apps/details?id=com.omnicad.app&amp;referrer=utm_source%3Dsite%26utm_medium%3Dlanding%26utm_campaign%3Dlanding" rel="noopener">
+        <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v10m0 0-4-4m4 4 4-4M3.5 15.5h13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Google Play에서 받기</a>
+    </div>
+  </div>
+</section>
+
 </main>
+
+<footer>
+  <div class="wrap">
+    <p class="org"><b>순수소프트</b> 매일 쓰는 앱을 광고 없이, 꼭 필요한 것만 담아 만듭니다.</p>
+    <nav aria-label="바닥글">
+      <a href="mailto:supasoft@naver.com">문의 supasoft@naver.com</a>
+      <a href="privacy.html">개인정보처리방침</a>
+      <a href="https://github.com/jwgo" rel="noopener">GitHub</a>
+    </nav>
+    <div class="tm">
+      <p>AutoCAD, DWG, DWF는 Autodesk, Inc.의 상표 또는 파일 형식이고, MicroStation과 DGN은 Bentley Systems, Inc.의 상표 또는 파일 형식입니다. 그 밖의 이름은 각 소유자의 상표입니다. 순수CAD는 독립 앱이며 이들 회사와 제휴하거나 이들 회사의 후원 또는 승인을 받지 않았습니다.</p>
+      <p>Google Play는 Google LLC의 상표입니다.</p>
+      <p>&copy; 2026 순수소프트</p>
+    </div>
+  </div>
+</footer>
 </body>
 </html>
