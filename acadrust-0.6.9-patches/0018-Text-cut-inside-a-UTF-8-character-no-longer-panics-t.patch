@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thibault Gattolliat <gattolliat.thibault@gmail.com>
+Date: Tue, 15 Dec 2026 18:38:18 +0100
+Subject: [PATCH] Text cut inside a UTF-8 character no longer panics the
+ DWG/DXF readers (upstream 7729d951, 2998cd1e)
+
+Ported from acadrust 7729d9513b7ac5064f4b7aa73cce23683f0d7c53 2998cd1ea494226344e375d9404a4821af2c02da.
+
+---
+ src/entities/acis/parser.rs         | 56 +++++++++++++++++++++++++----
+ src/io/dwg/dwg_reader.rs            | 37 ++++++++++++++++++-
+ src/io/dxf/reader/section_reader.rs | 12 ++++---
+ src/io/dxf/writer/r12.rs            |  2 +-
+ tests/dxf_r12_writer.rs             | 17 ++++++++-
+ tests/dxf_xdata_binary_chunk.rs     | 32 +++++++++++++++++
+ 6 files changed, 142 insertions(+), 14 deletions(-)
+ create mode 100644 tests/dxf_xdata_binary_chunk.rs
+
+diff --git a/src/entities/acis/parser.rs b/src/entities/acis/parser.rs
+index 5a2ab5d..0bd6f95 100644
+--- a/src/entities/acis/parser.rs
++++ b/src/entities/acis/parser.rs
+@@ -559,8 +559,9 @@ impl<'a> SatTokenizer<'a> {
+             let raw = self.next_raw_token()?;
+             let len: usize = raw.parse().unwrap_or(0);
+             self.skip_whitespace();
+-            if self.pos + len <= self.text.len() {
+-                let s = &self.text[self.pos..self.pos + len];
++            // A count past the end, or ending inside a character, reads the
++            // rest of the record as below.
++            if let Some(s) = self.pos.checked_add(len).and_then(|end| self.text.get(self.pos..end)) {
+                 self.pos += len;
+                 return Some(SatToken::String(s.to_string()));
+             } else {
+@@ -732,8 +733,8 @@ fn read_counted_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+     }
+ 
+     // Read exactly `len` bytes
+-    if *pos + len <= bytes.len() {
+-        let s = std::str::from_utf8(&bytes[*pos..*pos + len]).ok()?;
++    if let Some(chunk) = pos.checked_add(len).and_then(|end| bytes.get(*pos..end)) {
++        let s = std::str::from_utf8(chunk).ok()?;
+         *pos += len;
+         Some(s.to_string())
+     } else {
+@@ -774,8 +775,8 @@ fn read_legacy_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+     }
+ 
+     // Read exactly `len` bytes
+-    if *pos + len <= bytes.len() {
+-        let s = std::str::from_utf8(&bytes[*pos..*pos + len]).ok()?;
++    if let Some(chunk) = pos.checked_add(len).and_then(|end| bytes.get(*pos..end)) {
++        let s = std::str::from_utf8(chunk).ok()?;
+         *pos += len;
+         Some(s.to_string())
+     } else {
+@@ -1153,4 +1154,47 @@ mod tests {
+             splines.len()
+         );
+     }
++
++    fn v700(product_line: &str, body_record: &str) -> String {
++        format!(
++            "700 0 1 0\n{product_line}\n1e-06 9.9999999999999995e-07\n\
++             -0 asmheader $-1 -1 @12 700 7 0 0 @5 ACIS @3 7.0 @24 Thu Jan 01 00:00:00 2023 #\n\
++             {body_record}\nEnd-of-ACIS-data\n"
++        )
++    }
++
++    const V700_PRODUCT: &str = "@8 acadrust @8 ACIS 7.0 @24 Thu Jan 01 00:00:00 2023";
++
++    #[test]
++    fn a_counted_string_cut_inside_a_character_is_read() {
++        // `@1` ends inside the two bytes of `é`.
++        let doc = SatDocument::parse(&v700(V700_PRODUCT, "-1 body $-1 $-1 $-1 $-1 @1 é #")).unwrap();
++        assert_eq!(doc.records.len(), 2);
++        assert_eq!(doc.records[1].entity_type, "body");
++    }
++
++    #[test]
++    fn a_counted_string_longer_than_memory_is_read() {
++        let doc = SatDocument::parse(&v700(V700_PRODUCT, "-1 body $-1 $-1 $-1 $-1 @18446744073709551615 x #")).unwrap();
++        assert_eq!(doc.records.len(), 2);
++        assert_eq!(doc.records[1].entity_type, "body");
++    }
++
++    #[test]
++    fn a_product_string_longer_than_memory_is_read() {
++        let product = "@18446744073709551615 acadrust @8 ACIS 7.0 @24 Thu Jan 01 00:00:00 2023";
++        let doc = SatDocument::parse(&v700(product, "-1 body $-1 $-1 $-1 $-1 #")).unwrap();
++        assert_eq!(doc.records.len(), 2);
++    }
++
++    #[test]
++    fn a_legacy_product_string_longer_than_memory_is_read() {
++        let sat = "400 0 1 0\n\
++            18446744073709551615 Spatial ACIS Modeler 7 ACIS 4.0 24 Thu Jan 01 00:00:00 2023\n\
++            1e-06 9.9999999999999995e-07\n\
++            body $-1 $-1 $-1 $-1 #\n\
++            End-of-ACIS-data\n";
++        let doc = SatDocument::parse(sat).unwrap();
++        assert_eq!(doc.records.len(), 1);
++    }
+ }
+diff --git a/src/io/dwg/dwg_reader.rs b/src/io/dwg/dwg_reader.rs
+index 52a19d6..6c18249 100644
+--- a/src/io/dwg/dwg_reader.rs
++++ b/src/io/dwg/dwg_reader.rs
+@@ -4267,7 +4267,7 @@ pub(crate) fn recover_roundtrip_gradients(document: &mut crate::document::CadDoc
+                 // garbage bytes ("ACAD_XREC_ROUNDTRIP\x03q0…"), so match by
+                 // prefix rather than equality.
+                 if let Some((_, xrec_h)) = d.entries.iter().find(|(k, _)| {
+-                    k.len() >= 19 && k[..19].eq_ignore_ascii_case("ACAD_XREC_ROUNDTRIP")
++                    k.get(..19).is_some_and(|prefix| prefix.eq_ignore_ascii_case("ACAD_XREC_ROUNDTRIP"))
+                 }) {
+                     has_roundtrip = true;
+                     if let Some(ObjectType::XRecord(xr)) = document.objects.get(xrec_h) {
+@@ -4569,3 +4569,38 @@ fn current_style_names(doc: &mut crate::document::CadDocument) {
+         doc.header.current_dimstyle_name = s.name.clone();
+     }
+ }
++
++#[cfg(test)]
++mod roundtrip_gradient_tests {
++    use super::recover_roundtrip_gradients;
++    use crate::document::CadDocument;
++    use crate::entities::{EntityType, Hatch};
++    use crate::objects::{Dictionary, ObjectType};
++    use crate::xdata::{ExtendedDataRecord, XDataValue};
++
++    #[test]
++    fn a_dictionary_key_cut_inside_a_character_is_not_the_roundtrip_key() {
++        let mut document = CadDocument::new();
++        let xdictionary = document.allocate_handle();
++        let mut dictionary = Dictionary::new();
++        dictionary.handle = xdictionary;
++        // 18 ASCII bytes and a two-byte character: byte 19 falls inside it.
++        dictionary.entries.push(("ACAD_XREC_ROUNDTRIé".to_owned(), document.allocate_handle()));
++        document.objects.insert(xdictionary, ObjectType::Dictionary(dictionary));
++        let mut hatch = Hatch::solid();
++        hatch.common.xdictionary_handle = Some(xdictionary);
++        for (app, aci) in [("GradientColor1ACI", 1), ("GradientColor2ACI", 5)] {
++            let mut record = ExtendedDataRecord::new(app);
++            record.add_value(XDataValue::Integer16(aci));
++            hatch.common.extended_data.add_record(record);
++        }
++        let handle = document.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
++
++        recover_roundtrip_gradients(&mut document);
++
++        let Some(EntityType::Hatch(hatch)) = document.get_entity(handle) else {
++            panic!("expected EntityType::Hatch");
++        };
++        assert!(!hatch.gradient_color.enabled, "no roundtrip XRecord, so the hatch stays solid");
++    }
++}
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index c70bdbd..49ca1ab 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -17469,11 +17469,13 @@ impl<'a> SectionReader<'a> {
+                 1004 => {
+                     if let Some(ref mut record) = current_record {
+                         // Parse hex string to bytes
+-                        let bytes: Vec<u8> = (0..pair.value_string.len())
+-                            .step_by(2)
+-                            .filter_map(|i| {
+-                                let end = (i + 2).min(pair.value_string.len());
+-                                u8::from_str_radix(&pair.value_string[i..end], 16).ok()
++                        let bytes: Vec<u8> = pair
++                            .value_string
++                            .as_bytes()
++                            .chunks(2)
++                            .filter_map(|digits| {
++                                let digits = std::str::from_utf8(digits).ok()?;
++                                u8::from_str_radix(digits, 16).ok()
+                             })
+                             .collect();
+                         record.add_value(XDataValue::BinaryData(bytes));
+diff --git a/src/io/dxf/writer/r12.rs b/src/io/dxf/writer/r12.rs
+index 0e101cb..4437211 100644
+--- a/src/io/dxf/writer/r12.rs
++++ b/src/io/dxf/writer/r12.rs
+@@ -122,7 +122,7 @@ fn is_model_space(name: &str) -> bool {
+ }
+ 
+ fn is_paper_space(name: &str) -> bool {
+-    name.len() >= 12 && name[..12].eq_ignore_ascii_case("*Paper_Space")
++    name.get(..12).is_some_and(|prefix| prefix.eq_ignore_ascii_case("*Paper_Space"))
+ }
+ 
+ fn degrees(radians: f64) -> f64 {
+diff --git a/tests/dxf_r12_writer.rs b/tests/dxf_r12_writer.rs
+index 35ce3ff..ec6014f 100644
+--- a/tests/dxf_r12_writer.rs
++++ b/tests/dxf_r12_writer.rs
+@@ -3,7 +3,7 @@
+ use std::io::Cursor;
+ 
+ use acadrust::entities::*;
+-use acadrust::tables::Layer;
++use acadrust::tables::{BlockRecord, Layer};
+ use acadrust::types::{DxfVersion, Vector2, Vector3};
+ use acadrust::{CadDocument, DxfReader, DxfWriter};
+ 
+@@ -176,6 +176,21 @@ fn names_are_valid_r12_symbols() {
+     assert!(!pairs.iter().any(|(c, v)| *c == 8 && v.contains(' ')));
+ }
+ 
++#[test]
++fn a_block_name_with_a_character_across_byte_12_is_written() {
++    let mut doc = sample_document();
++    // `ç` takes bytes 11 and 12: a 12-byte prefix would cut it.
++    let mut record = BlockRecord::new("Fenêtre_Façade");
++    record.handle = doc.allocate_handle();
++    record.block_entity_handle = doc.allocate_handle();
++    record.block_end_handle = doc.allocate_handle();
++    doc.block_records.add(record).unwrap();
++
++    let text = write_r12(&doc);
++
++    assert!(pairs(&text).contains(&(2, "Fen_tre_Fa_ade".into())), "block renamed to an R12 symbol");
++}
++
+ #[test]
+ fn r12_output_reads_back() {
+     let text = write_r12(&sample_document());
+diff --git a/tests/dxf_xdata_binary_chunk.rs b/tests/dxf_xdata_binary_chunk.rs
+new file mode 100644
+index 0000000..e44e470
+--- /dev/null
++++ b/tests/dxf_xdata_binary_chunk.rs
+@@ -0,0 +1,32 @@
++//! An XDATA binary chunk (group 1004) is read as hex digit pairs.
++
++use std::io::Cursor;
++
++use acadrust::entities::EntityType;
++use acadrust::xdata::XDataValue;
++use acadrust::DxfReader;
++
++fn read_chunk(hex: &str) -> Vec<XDataValue> {
++    let dxf = format!(
++        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nAPPID\n70\n1\n0\nAPPID\n2\nACME\n70\n0\n0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n30\n0.0\n11\n1.0\n21\n1.0\n31\n0.0\n1001\nACME\n1004\n{hex}\n0\nENDSEC\n0\nEOF\n"
++    );
++    let document = DxfReader::from_reader(Cursor::new(dxf.into_bytes()))
++        .unwrap()
++        .read()
++        .unwrap();
++    let Some(EntityType::Line(line)) = document.entities().next() else {
++        panic!("expected EntityType::Line");
++    };
++    line.common.extended_data.get_record("ACME").expect("ACME XDATA").values.clone()
++}
++
++#[test]
++fn hex_pairs_become_bytes() {
++    assert_eq!(read_chunk("0AFF"), [XDataValue::BinaryData(vec![0x0A, 0xFF])]);
++}
++
++#[test]
++fn a_pair_cut_inside_a_character_is_skipped() {
++    // `é` takes bytes 3 and 4: the pair at bytes 2..4 would cut it.
++    assert_eq!(read_chunk("0Axé"), [XDataValue::BinaryData(vec![0x0A])]);
++}

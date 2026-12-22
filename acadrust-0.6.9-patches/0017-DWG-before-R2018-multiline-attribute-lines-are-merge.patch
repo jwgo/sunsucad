@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adrian Savu <adrian.alex.savu@gmail.com>
+Date: Thu, 10 Dec 2026 19:43:54 +0200
+Subject: [PATCH] DWG before R2018: multiline attribute lines are merged
+ on read, as in DXF
+
+Ported from acadrust 67311fe93d3492df84a606a18e36c826690d91b0.
+
+---
+ src/io/dwg/dwg_document_builder.rs | 5 +++++
+ src/io/dxf/mod.rs                  | 2 +-
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index 7683aae..8c15b13 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -4060,6 +4060,11 @@ impl DwgDocumentBuilder {
+         // are assembled.
+         Self::hydrate_block_markers(document);
+         Self::number_paper_space_viewports(document);
++        // Before R2018 a multiline attribute is stored as one attribute per
++        // line plus an ACAD_MLATT record, as in DXF.
++        if document.version < crate::types::DxfVersion::AC1032 {
++            crate::io::dxf::multiline_attributes::merge(document);
++        }
+         document.ensure_model_layout();
+ 
+         document.original_objects = document
+diff --git a/src/io/dxf/mod.rs b/src/io/dxf/mod.rs
+index a5e8111..ee7b0de 100644
+--- a/src/io/dxf/mod.rs
++++ b/src/io/dxf/mod.rs
+@@ -22,7 +22,7 @@
+ pub mod code_page;
+ mod dxf_code;
+ mod group_code_value;
+-mod multiline_attributes;
++pub(crate) mod multiline_attributes;
+ mod proxy_dxf_filer;
+ mod reader;
+ mod spline_flags;

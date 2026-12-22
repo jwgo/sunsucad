@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lipanconjured <lipanconjured@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 12:20:35 +0000
+Subject: [PATCH] fix(dwg): check a VIEWPORT's frozen layer count and
+ handle-map offsets of 2^63
+
+The frozen layer count is now read with read_count, which checks it
+against the bits the record has left as other array counts are, so a
+damaged count can no longer send the builder reading handles past the
+record's end.
+
+A signed modular char of magnitude 2^63 is i64::MIN when negative; a
+positive one does not fit in an i64 and is now an error, like a value
+whose bits run past 64.
+Ported from acadrust 1cb9f852e80cd970abb64e62e8ae13edc1d55713.
+
+---
+ src/io/dwg/dwg_stream_readers/handle_reader.rs     | 14 ++++++++++----
+ .../dwg_stream_readers/object_reader/entities.rs   |  5 +++--
+ 2 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/src/io/dwg/dwg_stream_readers/handle_reader.rs b/src/io/dwg/dwg_stream_readers/handle_reader.rs
+index afd1f7a..a5a043f 100644
+--- a/src/io/dwg/dwg_stream_readers/handle_reader.rs
++++ b/src/io/dwg/dwg_stream_readers/handle_reader.rs
+@@ -150,11 +150,17 @@ fn read_smc(data: &[u8]) -> Result<(i64, usize)> {
+         }
+     }
+ 
+-    let signed_value = value as i64;
+-    if (last_byte & 0x40) != 0 {
+-        Ok((-signed_value, i))
++    // A negative magnitude of 2^63 is i64::MIN; a positive one does not fit.
++    let signed_value = if (last_byte & 0x40) != 0 {
++        0i64.checked_sub_unsigned(value)
+     } else {
+-        Ok((signed_value, i))
++        i64::try_from(value).ok()
++    };
++    match signed_value {
++        Some(signed_value) => Ok((signed_value, i)),
++        None => Err(DxfError::InvalidFormat(format!(
++            "AcDb:Handles: an offset of magnitude {value} does not fit in an i64"
++        ))),
+     }
+ }
+ 
+diff --git a/src/io/dwg/dwg_stream_readers/object_reader/entities.rs b/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
+index 1e95159..c099336 100644
+--- a/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
++++ b/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
+@@ -2994,8 +2994,9 @@ pub fn read_viewport(
+         0
+     };
+ 
+-    // Status/UCS data (read for all versions)
+-    let frozen_layer_count = reader.read_bit_long();
++    // Status/UCS data (read for all versions). The frozen layer handles
++    // follow in the handle stream, so the count is checked like any other.
++    let frozen_layer_count = reader.read_count();
+     let status_flags = reader.read_bit_long();
+     let style_sheet = reader.read_variable_text();
+     let render_mode = reader.read_byte();

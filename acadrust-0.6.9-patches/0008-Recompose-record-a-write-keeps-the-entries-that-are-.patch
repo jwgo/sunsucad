@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:26:46 +0900
+Subject: [PATCH] Recompose record: a write keeps the entries that are not
+ table styles or tables
+
+ACDB_RECOMPOSE_DATA lists what AutoCAD rebuilds when it opens the drawing:
+section and detail view styles and constraint groups as well as table styles
+and tables. Writes worked the list out from the table styles and tables alone,
+so a drawing without tables (three corpus DWGs) lost the record, and one with
+tables lost the other entries. Those still in the drawing stay listed, first.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/io/dwg/dwg_writer.rs              | 58 +++++++++++++++--
+ src/objects/table_entity_roundtrip.rs | 28 ++++++++
+ tests/recompose_other_targets.rs      | 94 +++++++++++++++++++++++++++
+ 3 files changed, 174 insertions(+), 6 deletions(-)
+ create mode 100644 tests/recompose_other_targets.rs
+
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index 38c588a..d864142 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -1018,10 +1018,32 @@ fn prepare_table_style_roundtrip(document: &mut std::borrow::Cow<'_, CadDocument
+     if document.version < DxfVersion::AC1024 {
+         return;
+     }
+-    let has_recompose = document
++    // The drawing keeps its cell styles in maps when a table style has one, or the recompose
++    // record lists a table style or a table. A record that lists only other objects (MTEXT,
++    // section and detail view styles, constraint groups) says nothing about the table styles.
++    use crate::objects::ObjectType;
++    let record = document
+         .named_objects_dictionary()
+-        .is_some_and(|dictionary| dictionary.get("ACDB_RECOMPOSE_DATA").is_some());
+-    if !has_recompose {
++        .and_then(|dictionary| dictionary.get("ACDB_RECOMPOSE_DATA"));
++    let Some(record) = record else { return };
++    let lists_tables = match document.objects.get(&record) {
++        Some(ObjectType::XRecord(x)) => x.entries.iter().filter(|e| e.code == 330).filter_map(|e| e.value.as_handle()).any(|h| {
++            matches!(document.objects.get(&h), Some(ObjectType::TableStyle(_)))
++                || document.get_entity(h).is_some_and(|e| matches!(e, crate::entities::EntityType::Table(_)))
++        }),
++        _ => false,
++    };
++    let mapped = document.objects.iter().any(|(handle, object)| {
++        matches!(object, ObjectType::TableStyle(_))
++            && document
++                .extension_dictionary_handle(*handle)
++                .and_then(|d| match document.objects.get(&d) {
++                    Some(ObjectType::Dictionary(entries)) => entries.get("ACAD_ROUNDTRIP_2008_TABLESTYLE_CELLSTYLEMAP"),
++                    _ => None,
++                })
++                .is_some()
++    });
++    if !lists_tables && !mapped {
+         return;
+     }
+     crate::objects::prepare_table_style_cell_maps(document);
+@@ -1047,11 +1069,35 @@ fn drop_made_table_style_maps(document: &mut CadDocument, marker: Handle) {
+     if document.version < DxfVersion::AC1024 {
+         return;
+     }
++    // The recompose record loses its table styles and tables; it goes only when nothing else
++    // (section and detail view styles, constraint groups, ...) is left in it.
+     let recompose = document
+-        .named_objects_dictionary_mut()
+-        .and_then(|dictionary| dictionary.remove("ACDB_RECOMPOSE_DATA"));
++        .named_objects_dictionary()
++        .and_then(|dictionary| dictionary.get("ACDB_RECOMPOSE_DATA"));
+     if let Some(record) = recompose {
+-        document.objects.remove(&record);
++        let tables: std::collections::HashSet<Handle> = document
++            .objects
++            .iter()
++            .filter_map(|(handle, object)| matches!(object, ObjectType::TableStyle(_)).then_some(*handle))
++            .chain(document.entities().filter_map(|entity| match entity {
++                crate::entities::EntityType::Table(table) => Some(table.common.handle),
++                _ => None,
++            }))
++            .collect();
++        let left = match document.objects.get_mut(&record) {
++            Some(ObjectType::XRecord(x)) => {
++                x.entries.retain(|entry| entry.code != 330 || entry.value.as_handle().is_none_or(|h| !tables.contains(&h)));
++                x.synchronize_object_references();
++                x.entries.iter().any(|entry| entry.code == 330)
++            }
++            _ => false,
++        };
++        if !left {
++            if let Some(dictionary) = document.named_objects_dictionary_mut() {
++                dictionary.remove("ACDB_RECOMPOSE_DATA");
++            }
++            document.objects.remove(&record);
++        }
+     }
+     let styles: Vec<Handle> = document
+         .objects
+diff --git a/src/objects/table_entity_roundtrip.rs b/src/objects/table_entity_roundtrip.rs
+index a84cab0..509292e 100644
+--- a/src/objects/table_entity_roundtrip.rs
++++ b/src/objects/table_entity_roundtrip.rs
+@@ -151,6 +151,34 @@ pub(crate) fn prepare_table_recompose_data(document: &mut std::borrow::Cow<'_, C
+     let existing = document
+         .named_objects_dictionary()
+         .and_then(|dictionary| dictionary.get(RECOMPOSE_KEY));
++    // What the record lists besides table styles and tables (AutoCAD lists section and detail
++    // view styles, constraint groups and other objects it rebuilds) stays listed, first, while
++    // it is still in the drawing: only the table styles and tables are worked out here.
++    let others: Vec<Handle> = existing
++        .and_then(|record| match document.objects.get(&record) {
++            Some(ObjectType::XRecord(record)) => Some(
++                record
++                    .entries
++                    .iter()
++                    .filter(|entry| entry.code == 330)
++                    .filter_map(|entry| entry.value.as_handle())
++                    .filter(|handle| match document.objects.get(handle) {
++                        Some(ObjectType::TableStyle(_)) => false,
++                        Some(_) => true,
++                        None => document
++                            .get_entity(*handle)
++                            .is_some_and(|entity| !matches!(entity, EntityType::Table(_))),
++                    })
++                    .collect(),
++            ),
++            _ => None,
++        })
++        .unwrap_or_default();
++    let targets: Vec<Handle> = others
++        .iter()
++        .copied()
++        .chain(targets.into_iter().filter(|handle| !others.contains(handle)))
++        .collect();
+     let entries: Vec<XRecordEntry> = std::iter::once(XRecordEntry::int32(90, 1))
+         .chain(targets.iter().map(|handle| XRecordEntry::handle(330, *handle)))
+         .collect();
+diff --git a/tests/recompose_other_targets.rs b/tests/recompose_other_targets.rs
+new file mode 100644
+index 0000000..9608abe
+--- /dev/null
++++ b/tests/recompose_other_targets.rs
+@@ -0,0 +1,94 @@
++//! The root dictionary's recompose record (ACDB_RECOMPOSE_DATA) lists what AutoCAD rebuilds on
++//! open: table styles and tables, but also section and detail view styles, constraint groups and
++//! other objects. Writes worked the list out from the table styles and tables alone, so a drawing
++//! without tables lost the record and every other entry with it.
++
++use acadrust::objects::{ObjectType, XRecord, XRecordEntry};
++use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfVersion, DxfWriter, Handle};
++use std::io::Cursor;
++
++/// A drawing whose recompose record lists one other object (an XRECORD under the root).
++fn drawing() -> (CadDocument, Handle) {
++    let mut doc = CadDocument::new();
++    doc.version = DxfVersion::AC1032;
++    let root = doc.header.named_objects_dict_handle;
++    let other = doc.allocate_handle();
++    let mut o = XRecord::named("OTHER");
++    o.handle = other;
++    o.owner = root;
++    o.add_entry(XRecordEntry::int32(90, 7));
++    doc.objects.insert(other, ObjectType::XRecord(o));
++    let rec = doc.allocate_handle();
++    let mut r = XRecord::named("ACDB_RECOMPOSE_DATA");
++    r.handle = rec;
++    r.owner = root;
++    r.reactors = vec![root];
++    r.add_entry(XRecordEntry::int32(90, 1));
++    r.add_entry(XRecordEntry::handle(330, other));
++    doc.objects.insert(rec, ObjectType::XRecord(r));
++    let dict = doc.named_objects_dictionary_mut().unwrap();
++    dict.add_entry("OTHER", other);
++    dict.add_entry("ACDB_RECOMPOSE_DATA", rec);
++    (doc, other)
++}
++
++/// The handles the recompose record lists, by what they name now.
++fn listed(doc: &CadDocument) -> Option<Vec<String>> {
++    let rec = doc.named_objects_dictionary()?.get("ACDB_RECOMPOSE_DATA")?;
++    let Some(ObjectType::XRecord(r)) = doc.objects.get(&rec) else { return None };
++    Some(
++        r.entries
++            .iter()
++            .filter(|e| e.code == 330)
++            .filter_map(|e| e.value.as_handle())
++            .map(|h| match doc.objects.get(&h) {
++                Some(ObjectType::XRecord(x)) => x.name.clone(),
++                _ => format!("{h:?}"),
++            })
++            .collect(),
++    )
++}
++
++#[test]
++fn a_dxf_write_keeps_the_recompose_records_other_entries() {
++    let (doc, _) = drawing();
++    let bytes = DxfWriter::new(&doc).with_version(DxfVersion::AC1032).write_to_vec().expect("write dxf");
++    let back = DxfReader::from_reader(Cursor::new(bytes)).expect("open").read().expect("read");
++    assert_eq!(listed(&back), Some(vec!["OTHER".to_string()]));
++}
++
++#[test]
++fn a_dwg_write_keeps_the_recompose_records_other_entries() {
++    let (doc, _) = drawing();
++    let dwg = DwgWriter::write_to_vec(&doc).expect("write dwg");
++    let back = DwgReader::from_stream(Cursor::new(dwg)).read().expect("read");
++    assert_eq!(listed(&back), Some(vec!["OTHER".to_string()]));
++}
++
++#[test]
++fn a_dwg_write_of_converter_made_maps_keeps_the_other_entries() {
++    // The marker a DWG-to-DXF converter adds when it made the cell style maps: the write drops
++    // the maps and the table styles from the recompose record, not the record's other entries.
++    let (mut doc, _) = drawing();
++    let root = doc.header.named_objects_dict_handle;
++    let marker = doc.allocate_handle();
++    let mut m = XRecord::named("ACRUST_CELLSTYLEMAPS_MADE");
++    m.handle = marker;
++    m.owner = root;
++    doc.objects.insert(marker, ObjectType::XRecord(m));
++    doc.named_objects_dictionary_mut().unwrap().add_entry("ACRUST_CELLSTYLEMAPS_MADE", marker);
++    let dwg = DwgWriter::write_to_vec(&doc).expect("write dwg");
++    let back = DwgReader::from_stream(Cursor::new(dwg)).read().expect("read");
++    assert_eq!(listed(&back), Some(vec!["OTHER".to_string()]));
++    assert!(back.named_objects_dictionary().unwrap().get("ACRUST_CELLSTYLEMAPS_MADE").is_none());
++}
++
++#[test]
++fn a_recompose_record_of_other_objects_gives_the_table_styles_no_maps() {
++    // A drawing whose record lists only other objects and whose table styles have no maps: an
++    // R2010+ DWG write adds no maps, and the record lists what it did.
++    let (doc, _) = drawing();
++    let dwg = DwgWriter::write_to_vec(&doc).expect("write dwg");
++    let back = DwgReader::from_stream(Cursor::new(dwg)).read().expect("read");
++    assert_eq!(listed(&back), Some(vec!["OTHER".to_string()]));
++}

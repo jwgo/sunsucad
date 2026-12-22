@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:01:48 +0900
+Subject: [PATCH] DWG: R2010+ saves keep table styles' cell style maps and the
+ recompose record
+
+AutoCAD's own R2010+ drawings carry each table style's cell styles twice: in
+the R2010+ table style record and in the style's cell style map
+(ACAD_ROUNDTRIP_2008_TABLESTYLE_CELLSTYLEMAP), with the root dictionary's
+ACDB_RECOMPOSE_DATA record naming the style. The DWG writer dropped the map
+for R2010+ saves, and with it the recompose record, so such a drawing read
+and saved again lost both objects. R2010+ saves now keep the map; in a
+drawing whose root dictionary has the recompose record, a style that comes
+without its map (read from a DXF that left it out, or edited) gets it made
+again, as the DXF writer does, and the record names the styles. A drawing
+without the record gets no maps it didn't have.
+---
+ src/io/dwg/dwg_writer.rs | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index 2571945..afe8fc8 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -75,6 +75,7 @@ impl DwgWriter {
+         prepare_table_keys(&mut prepared);
+         prepare_active_viewport_elevation(&mut prepared);
+         prepare_roundtrip_records(&mut prepared);
++        prepare_table_style_roundtrip(&mut prepared);
+         prepare_plot_style_name_dictionary(&mut prepared);
+         // R2010+ style records own their starting table; older ones keep it
+         // in the extension dictionary.
+@@ -172,6 +173,7 @@ impl DwgWriter {
+         prepare_table_keys(&mut prepared);
+         prepare_active_viewport_elevation(&mut prepared);
+         prepare_roundtrip_records(&mut prepared);
++        prepare_table_style_roundtrip(&mut prepared);
+         prepare_plot_style_name_dictionary(&mut prepared);
+         // R2010+ style records own their starting table; older ones keep it
+         // in the extension dictionary.
+@@ -1000,6 +1002,25 @@ pub(crate) fn prepare_table_keys(document: &mut std::borrow::Cow<'_, CadDocument
+     document.to_mut().resync_table_keys();
+ }
+ 
++/// R2010+ saves of a drawing that keeps its table styles' cell styles in cell style maps too (its
++/// root dictionary has the recompose record, as AutoCAD's own R2010+ drawings do): each table
++/// style with R2010+ cell styles keeps them in its map (a style read from a DXF that left the map
++/// out, or edited, gets it made again) and the recompose record names those styles. A drawing
++/// without the record gets no maps it didn't have.
++fn prepare_table_style_roundtrip(document: &mut std::borrow::Cow<'_, CadDocument>) {
++    if document.version < DxfVersion::AC1024 {
++        return;
++    }
++    let has_recompose = document
++        .named_objects_dictionary()
++        .is_some_and(|dictionary| dictionary.get("ACDB_RECOMPOSE_DATA").is_some());
++    if !has_recompose {
++        return;
++    }
++    crate::objects::prepare_table_style_cell_maps(document);
++    crate::objects::prepare_table_recompose_data(document);
++}
++
+ fn prepare_roundtrip_records(document: &mut std::borrow::Cow<'_, CadDocument>) {
+     use crate::objects::{ObjectType, XRecordValue};
+     if document.version < DxfVersion::AC1024 {
+@@ -1010,7 +1031,11 @@ fn prepare_roundtrip_records(document: &mut std::borrow::Cow<'_, CadDocument>) {
+     for (handle, object) in &document.objects {
+         let roundtrip_owner = match object {
+             ObjectType::VisualStyle(style) => style.properties.len() >= 58,
+-            ObjectType::TableStyle(style) => !style.modern_overrides.is_empty(),
++            // A table style keeps its cell style map and data-type group: AutoCAD's own R2010+
++            // drawings carry them beside the R2010+ records (and the root dictionary's recompose
++            // record names the style while the map is there), so dropping them loses objects
++            // the drawing had.
++            ObjectType::TableStyle(_) => false,
+             _ => false,
+         };
+         if !roundtrip_owner {

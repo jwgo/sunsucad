@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Oliveira <183933271+david-oliveira88@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 13:22:01 -0300
+Subject: [PATCH] fix(dwg): a viewport is off only when 0x20000 is set
+
+The DXF reference names VIEWPORT status bit 0x8000 "currently always
+enabled" and 0x20000 "turns the viewport off". Some writers leave 0x8000
+clear (ezdxf writes 0x4000 for a locked viewport) and AutoCAD keeps that
+value when it saves the drawing as DWG, then shows and plots the viewport.
+
+- Reader: the DWG builder takes a viewport without 0x20000 as on, the rule
+  the DXF reader already applies through group 68.
+- Writer: DWG has no group 68, so a viewport whose `status.is_on` is false
+  is written with 0x20000; off viewports still read back off
+  (`tests/issue120.rs`).
+
+Closes #1023
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Ported from acadrust 58ab4ddb3becf6de61a992be429d642f18fd9965.
+
+---
+ src/io/dwg/dwg_document_builder.rs                      | 8 ++++++++
+ src/io/dwg/dwg_stream_writers/object_writer/entities.rs | 7 ++++++-
+ 2 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index 21f62ba..a1e175c 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -4894,6 +4894,14 @@ impl DwgDocumentBuilder {
+                         e.grid_major = data.grid_major;
+                     }
+                     e.status = ViewportStatusFlags::from_bits(data.status_flags);
++                    // Bit 0x8000 is only "currently always enabled", which some
++                    // writers leave clear (AutoCAD keeps such a value when it
++                    // saves the drawing); only 0x20000 turns the viewport off.
++                    // DWG has no group 68 to fall back on, as the DXF reader
++                    // does, so a viewport not explicitly off is on.
++                    if !e.status.is_off {
++                        e.status.is_on = true;
++                    }
+                     // VIEWPORT grid behavior uses status bits 18..21.
+                     e.grid_flags = crate::entities::GridFlags::from_bits(
+                         ((data.status_flags >> 18) & 0xf) as i16,
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index 707a490..96b93fc 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -2345,7 +2345,12 @@ impl<'a> DwgObjectWriter<'a> {
+         } else {
+             0
+         };
+-        self.writer.write_bit_long(e.status.to_bits() | grid_bits);
++        // DWG has no group 68: an off viewport must carry 0x20000, the bit
++        // AutoCAD (and the reader) take as "off". A viewport that is only
++        // missing 0x8000 ("currently always enabled") reads back as on.
++        let off_bit = if e.status.is_on { 0 } else { 0x20000 };
++        self.writer
++            .write_bit_long(e.status.to_bits() | off_bit | grid_bits);
+         // Style Sheet TV 1
+         self.writer.write_variable_text(&e.style_sheet);
+         // Render Mode RC 281

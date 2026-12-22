@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:51:07 +0900
+Subject: [PATCH] Spline: a closed fit spline without tangents closes smoothly
+
+The clamped cubic through the fit points of a closed fit-point spline
+with no start or end tangent takes equal first and second derivatives
+at the seam, as AutoCAD draws it, instead of zero second derivatives at
+both ends, which left a corner where the last fit point meets the
+first (DomCR ACadSharp export_sample.dwg, hatch layout).
+---
+ src/entities/spline.rs | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/entities/spline.rs b/src/entities/spline.rs
+index a744d2c..485566e 100644
+--- a/src/entities/spline.rs
++++ b/src/entities/spline.rs
+@@ -356,9 +356,26 @@ impl Spline {
+                 (row(u, 1), tangent.normalize() * speed)
+             }
+         };
+-        let mut rows = vec![(unit(0), q[0]), end(u0, self.begin_tangent)];
++        // A closed fit spline without tangents closes smoothly, as AutoCAD draws it: the first
++        // and second derivatives at the end equal those at the start (natural ends would leave
++        // a corner where the last fit point meets the first).
++        let periodic = self.flags.closed
++            && self.begin_tangent == Vector3::ZERO
++            && self.end_tangent == Vector3::ZERO
++            && n >= 3
++            && (q[n] - q[0]).length() < 1e-9;
++        let seam = |d: usize| {
++            let (a, b) = (row(u0, d), row(un, d));
++            (a.iter().zip(&b).map(|(x, y)| x - y).collect::<Vec<_>>(), Vector3::ZERO)
++        };
++        let (first_end, last_end) = if periodic {
++            (seam(1), seam(2))
++        } else {
++            (end(u0, self.begin_tangent), end(un, self.end_tangent))
++        };
++        let mut rows = vec![(unit(0), q[0]), first_end];
+         rows.extend((1..n).map(|k| (row(params[k], 0), q[k])));
+-        rows.push(end(un, self.end_tangent));
++        rows.push(last_end);
+         rows.push((unit(m - 1), q[n]));
+         let points = solve(rows)?;
+         Some(ClampedSpline {

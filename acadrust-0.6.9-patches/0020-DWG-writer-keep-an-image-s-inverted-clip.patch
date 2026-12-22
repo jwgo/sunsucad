@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:22:54 +0900
+Subject: [PATCH] DWG writer: keep an image's inverted clip
+
+From R2010 an IMAGE has a clip_inverted bit after its fade, which the reader already maps to
+the inside clip mode (DXF 290 = 1: the inside of the boundary is hidden). The writer always
+wrote it off, so an image that showed what lies outside its boundary showed the inside again
+after a DWG save.
+---
+ .../object_writer/entities.rs                 |  4 +++-
+ tests/dxf_image_clip_mode.rs                  | 19 +++++++++++++++++++
+ 2 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index 96b93fc..6dd1808 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -4170,7 +4170,9 @@ impl<'a> DwgObjectWriter<'a> {
+         self.writer.write_byte(e.fade);
+ 
+         if self.version.r2010_plus() {
+-            self.writer.write_bit(false); // clip is inverted
++            // Clip is inverted: the inside mode (DXF 290 = 1) hides what is inside the boundary.
++            self.writer
++                .write_bit(e.clip_boundary.clip_mode == crate::entities::raster_image::ClipMode::Inside);
+         }
+ 
+         // Clip boundary
+diff --git a/tests/dxf_image_clip_mode.rs b/tests/dxf_image_clip_mode.rs
+index dce24cc..32843fe 100644
+--- a/tests/dxf_image_clip_mode.rs
++++ b/tests/dxf_image_clip_mode.rs
+@@ -114,3 +114,22 @@ fn image_without_clipping_writes_default_mode() {
+     let read = dxf_round_trip(&document);
+     assert_eq!(clip_mode_of(&read, image), ClipMode::Outside);
+ }
++
++/// The DWG keeps the mode too (R2010 on: the `clip_inverted` bit after the
++/// fade); the writer always wrote it off, so an inside clip read back as an
++/// outside one.
++#[test]
++fn inside_clip_mode_survives_a_dwg_round_trip() {
++    for (mode, version) in [
++        (ClipMode::Inside, DxfVersion::AC1024),
++        (ClipMode::Inside, DxfVersion::AC1032),
++        (ClipMode::Outside, DxfVersion::AC1032),
++    ] {
++        let (document, image) = image_document(version, mode);
++        let dwg = acadrust::DwgWriter::write_to_vec(&document).expect("DWG write");
++        let read = acadrust::DwgReader::from_stream(Cursor::new(dwg))
++            .read()
++            .expect("DWG read");
++        assert_eq!(clip_mode_of(&read, image), mode, "{version:?}");
++    }
++}

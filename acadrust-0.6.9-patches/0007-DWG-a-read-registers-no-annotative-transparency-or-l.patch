@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 03:27:15 +0900
+Subject: [PATCH] DWG: a read registers no annotative, transparency or layer
+ description application the file lacks
+
+A new document registers AcadAnnotative, AcCmTransparency and
+AcAecLayerStandard, and the DWG reader kept them when the drawing's APPID
+table had none, so every DWG read and written back gained up to three APPID
+records. They are left out when the file's table lacks them (and no style is
+annotative); a writer that needs one registers it again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/io/dwg/dwg_document_builder.rs | 17 +++++++++++++++++
+ tests/dwg_default_app_ids.rs       | 27 +++++++++++++++++++++++++++
+ 2 files changed, 44 insertions(+)
+ create mode 100644 tests/dwg_default_app_ids.rs
+
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index 9749e2b..21f62ba 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -3762,6 +3762,23 @@ impl DwgDocumentBuilder {
+                     entry.handle = new;
+                 }
+             }
++
++            // The applications a new document registers for data the writers
++            // derive (annotative styles, layer transparency and description)
++            // are not the drawing's when its APPID table lacks them: written
++            // back, they would add records the drawing never had. A writer that
++            // needs one registers it again (a DXF read starts from a new
++            // document).
++            if !source_app_id_names.is_empty() {
++                let source: HashSet<String> = source_app_id_names.values().cloned().collect();
++                for name in ["AcadAnnotative", "AcCmTransparency", crate::tables::layer::LAYER_DESCRIPTION_APP] {
++                    let annotative = name == "AcadAnnotative"
++                        && (document.text_styles.iter().any(|s| s.annotative) || document.dim_styles.iter().any(|s| s.annotative));
++                    if !annotative && !source.contains(&crate::tables::normalize_name(name)) {
++                        let _ = document.app_ids.remove(name);
++                    }
++                }
++            }
+         }
+ 
+         {
+diff --git a/tests/dwg_default_app_ids.rs b/tests/dwg_default_app_ids.rs
+new file mode 100644
+index 0000000..e053633
+--- /dev/null
++++ b/tests/dwg_default_app_ids.rs
+@@ -0,0 +1,27 @@
++//! A DWG read registers none of the applications a new document starts with (annotative styles,
++//! layer transparency and description) that the drawing's APPID table lacks.
++
++use acadrust::{DwgReader, DwgWriter};
++use acadrust::{CadDocument, DxfVersion};
++
++#[test]
++fn a_dwg_read_adds_no_applications_the_file_lacks() {
++    let mut source = CadDocument::new();
++    source.version = DxfVersion::AC1018;
++    for name in ["AcadAnnotative", "AcCmTransparency", "AcAecLayerStandard"] {
++        source.app_ids.remove(name);
++    }
++    let dwg = DwgWriter::write_to_vec(&source).expect("write");
++    let read = DwgReader::from_stream(std::io::Cursor::new(dwg)).read().expect("read");
++    let names: Vec<String> = read.app_ids.iter().map(|a| a.name.to_ascii_uppercase()).collect();
++    assert!(names.iter().any(|n| n == "ACAD"), "{names:?}");
++    for name in ["ACADANNOTATIVE", "ACCMTRANSPARENCY", "ACAECLAYERSTANDARD"] {
++        assert!(!names.iter().any(|n| n == name), "{name} in {names:?}");
++    }
++    // A file that has them keeps them.
++    let mut source = CadDocument::new();
++    source.version = DxfVersion::AC1018;
++    let dwg = DwgWriter::write_to_vec(&source).expect("write");
++    let read = DwgReader::from_stream(std::io::Cursor::new(dwg)).read().expect("read");
++    assert!(read.app_ids.get("AcCmTransparency").is_some());
++}

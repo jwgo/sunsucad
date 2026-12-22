@@ -1,0 +1,1610 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 01:49:18 +0900
+Subject: [PATCH] DWG: read drawings older than Release 10 (AutoCAD 1.x to 2.6
+ and Release 9)
+
+`r12::early` reads AC1.40, AC2.10, AC1001-AC1005 into a document: header
+variables, LINE, POINT, CIRCLE, ARC, TEXT, SOLID, TRACE, 3DFACE, 3DLINE,
+POLYLINE/VERTEX, INSERT/ATTDEF/ATTRIB, BLOCK, DIMENSION and SHAPE, and the
+block, layer, text style and linetype tables. Saved views are counted, not
+read. A record or section it cannot decode is left out and named in the
+read's notes; a damaged file never panics.
+
+Clean-room method: the layouts were worked out only from byte inspection of
+sample drawings and the DXF files exported from them that sit next to them
+(read as data), plus the publicly known R10-R12 record framing this module
+already reads. No LibreDWG source code, documentation or headers were read,
+and no LibreDWG program was run on these files to learn their layout. The
+sample drawings are not part of this repository; the tests use self-made
+drawings in the same layouts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/io/dwg/dwg_reader.rs      |  81 +++
+ src/io/dwg/r12/early.rs       | 917 ++++++++++++++++++++++++++++++++++
+ src/io/dwg/r12/early_tests.rs | 339 +++++++++++++
+ src/io/dwg/r12/entities.rs    | 102 +++-
+ src/io/dwg/r12/header.rs      |   4 +
+ src/io/dwg/r12/mod.rs         |   1 +
+ 6 files changed, 1434 insertions(+), 10 deletions(-)
+ create mode 100644 src/io/dwg/r12/early.rs
+ create mode 100644 src/io/dwg/r12/early_tests.rs
+
+diff --git a/src/io/dwg/dwg_reader.rs b/src/io/dwg/dwg_reader.rs
+index bc775e5..8345a5d 100644
+--- a/src/io/dwg/dwg_reader.rs
++++ b/src/io/dwg/dwg_reader.rs
+@@ -1286,6 +1286,11 @@ impl<R: Read + Seek> DwgReader<R> {
+         let mut magic = [0u8; 6];
+         self.stream.read_exact(&mut magic)?;
+         self.stream.seek(SeekFrom::Start(0))?;
++        if crate::io::dwg::r12::early::is_early(&magic) {
++            let mut bytes = Vec::new();
++            self.stream.read_to_end(&mut bytes)?;
++            return self.read_early(&bytes, failsafe, diagnostics);
++        }
+         if magic == *b"AC1009" || magic == *b"AD1009" || magic == *b"AC1006" {
+             let mut bytes = Vec::new();
+             self.stream.read_to_end(&mut bytes)?;
+@@ -1928,6 +1933,82 @@ impl<R: Read + Seek> DwgReader<R> {
+     ///
+     /// # Returns
+     /// A `DwgFileHeaderInfo` containing all extracted data.
++    /// A DWG older than R10 (`r12::early`): what decodes is read, and each record left out
++    /// is a diagnostic (with its type), as are the reader's notes (code `early-note`).
++    fn read_early(
++        &mut self,
++        bytes: &[u8],
++        failsafe: bool,
++        mut diagnostics: Vec<ReadDiagnostic>,
++    ) -> std::result::Result<crate::io::read::ReadOutcome, DxfError> {
++        let (mut document, read) = match crate::io::dwg::r12::early::read_document(
++            bytes,
++            self.legacy_font_resolver.as_deref(),
++            self.r12_code_page.as_deref(),
++        ) {
++            Ok(read) => read,
++            Err(error) if failsafe => {
++                report_read_error(
++                    &mut self.notifications,
++                    &mut diagnostics,
++                    "legacy-read-failed",
++                    ReadStage::RecordStream,
++                    None,
++                    format!("Failsafe: pre-R10 read failed: {error}"),
++                );
++                let mut document = crate::document::CadDocument::default();
++                document.notifications.extend(std::mem::take(&mut self.notifications));
++                let stats = crate::io::read::ReadStats::from_document(
++                    &document,
++                    SourceFormat::Dwg,
++                    1,
++                    0,
++                    0,
++                    1,
++                    false,
++                    true,
++                    false,
++                    diagnostics,
++                );
++                return Ok(crate::io::read::ReadOutcome::new(document, stats));
++            }
++            Err(error) => return Err(error),
++        };
++        for (index, (kind, why)) in read.skipped.iter().enumerate() {
++            let mut diagnostic = ReadDiagnostic::new(
++                "early-record-skipped",
++                ReadStage::RecordStream,
++                format!("pre-R10 {kind} record left out: {why}"),
++            );
++            diagnostic.record_handle = Some(index as u64 + 1);
++            diagnostic.record_type = Some((*kind).to_string());
++            push_read_diagnostic(&mut diagnostics, diagnostic);
++        }
++        for note in &read.notes {
++            push_read_diagnostic(
++                &mut diagnostics,
++                ReadDiagnostic::new("early-note", ReadStage::RecordStream, note.clone()),
++            );
++        }
++        self.report_progress(1000);
++        crate::document::sync_dimension_arrow_header(&mut document);
++        document.notifications.extend(std::mem::take(&mut self.notifications));
++        let skipped = read.skipped.len();
++        let stats = crate::io::read::ReadStats::from_document(
++            &document,
++            SourceFormat::Dwg,
++            1,
++            read.records,
++            read.records.saturating_sub(skipped),
++            skipped,
++            true,
++            false,
++            true,
++            diagnostics,
++        );
++        Ok(crate::io::read::ReadOutcome::new(document, stats))
++    }
++
+     pub fn read_file_header(&mut self) -> Result<DwgFileHeaderInfo, DxfError> {
+         self.decompressed_bytes_used = 0;
+         self.stream.seek(SeekFrom::Start(0))?;
+diff --git a/src/io/dwg/r12/early.rs b/src/io/dwg/r12/early.rs
+new file mode 100644
+index 0000000..c7dc59b
+--- /dev/null
++++ b/src/io/dwg/r12/early.rs
+@@ -0,0 +1,917 @@
++//! Reading of DWG files older than R10: AutoCAD 1.x (AC1.40, AC1.50), 2.x (AC2.10 …) and
++//! the releases stamped AC1001 … AC1005 (AutoCAD 2.5, 2.6, Release 9).
++//!
++//! # How the layouts were found (clean room)
++//!
++//! Nothing here comes from another implementation's source code or documentation. The
++//! layouts were worked out from the bytes of a few sample drawings, by comparing them with
++//! the DXF files exported from the same drawings, and from the R10 (AC1006) layout this
++//! crate already reads:
++//!
++//! * The sized-record family (AC2.10, AC1001 … AC1005) is R10 without its later parts: five
++//!   symbol tables (BLOCK, LAYER, STYLE, LTYPE, VIEW) with the R10 row layouts (AC1003 rows
++//!   end with one more byte; AC2.10 styles have no big-font name), the R10 header variables
++//!   cut off where the entity section starts, and the R10 entity framing with 2D points
++//!   (see [`Revision::Early`](super::header::Revision::Early)). The samples were AC2.10,
++//!   AC1003 and AC1004 drawings.
++//! * AutoCAD 1.x (AC1.40) has no tables: a short header, the layer colours, and from 0x202
++//!   a stream of records that are a type and a layer number followed by fixed data (blocks
++//!   are defined inline between BLOCK and ENDBLK). Layers are numbers, and are named so.
++//!   The sample was an AC1.40 drawing.
++//!
++//! A layout no sample showed is refused rather than guessed: a record whose contents don't
++//! decode is left out (and counted), and a stream whose framing breaks is read up to there.
++
++use std::collections::HashMap;
++use std::io::Cursor;
++
++use super::entities::{decode_positioned, EntityRecord, SkippedRecord};
++use super::header::Revision;
++use super::tables::entity_tables;
++use super::traversal::{reassemble_sections, SectionRecords};
++use super::{
++    assign_compound_owners, ensure_table_defaults, import_handles, import_layouts, metadata,
++    table_section_to_dxf, write_record_section, ImportFontResolver,
++};
++use crate::document::CadDocument;
++use crate::error::{DxfError, Result};
++use crate::io::dxf::code_page::{
++    decode_cif_escapes_in, encoding_from_code_page, LegacyEncoding,
++};
++use crate::io::dxf::DxfReader;
++use crate::types::DxfVersion;
++
++/// The version stamps whose layout a sample drawing confirmed.
++pub const CHECKED_STAMPS: [&str; 4] = ["AC1.40", "AC2.10", "AC1003", "AC1004"];
++
++/// Whether `magic` (the first six bytes) is the stamp of a DWG older than R10.
++pub fn is_early(magic: &[u8]) -> bool {
++    matches!(
++        magic,
++        b"AC1001" | b"AC1002" | b"AC1003" | b"AC1004" | b"AC1005"
++    ) || (magic.len() == 6
++        && (magic.starts_with(b"AC1.") || magic.starts_with(b"AC2."))
++        && magic[4..].iter().all(u8::is_ascii_digit))
++}
++
++/// What a read found besides the drawing.
++#[derive(Debug, Default)]
++pub struct EarlyRead {
++    /// Entity records in the file (decoded or not), JUMPs and deleted records aside.
++    pub records: usize,
++    /// Records whose framing held but whose contents didn't decode: type name and why.
++    pub skipped: Vec<SkippedRecord>,
++    /// What else wasn't read, as sentences for the person reading the drawing.
++    pub notes: Vec<String>,
++}
++
++struct Parts {
++    tables: [Vec<EntityRecord>; 10],
++    entities: Vec<EntityRecord>,
++    blocks: Vec<EntityRecord>,
++    /// HEADER section groups (`9 $NAME` and values) for the DXF bridge.
++    header: String,
++}
++
++fn invalid(message: impl Into<String>) -> DxfError {
++    DxfError::InvalidFormat(message.into())
++}
++
++/// Read a DWG older than R10 into a document (as an R11/R12 one).
++pub(crate) fn read_document(
++    data: &[u8],
++    font_resolver: Option<&ImportFontResolver>,
++    code_page_override: Option<&str>,
++) -> Result<(CadDocument, EarlyRead)> {
++    let magic = data
++        .get(..6)
++        .ok_or_else(|| invalid("Truncated pre-R10 DWG header"))?;
++    if !is_early(magic) {
++        return Err(invalid("Not a pre-R10 DWG"));
++    }
++    let code_page = code_page_override.unwrap_or("ANSI_1252");
++    let encoding = encoding_from_code_page(code_page).unwrap_or(encoding_rs::WINDOWS_1252.into());
++    let mut read = EarlyRead::default();
++    let parts = if magic.starts_with(b"AC1.") {
++        read_inline(data, encoding, &mut read)?
++    } else {
++        read_sized(data, code_page, encoding, &mut read)?
++    };
++    let document = finish(parts, font_resolver)?;
++    Ok((document, read))
++}
++
++/// The DXF bridge shared with the R10–R12 reader.
++fn finish(parts: Parts, font_resolver: Option<&ImportFontResolver>) -> Result<CadDocument> {
++    let Parts {
++        mut tables,
++        mut entities,
++        mut blocks,
++        header,
++    } = parts;
++    let handles = import_handles::ImportHandles::assign(
++        0,
++        &mut tables,
++        &mut blocks,
++        &mut entities,
++        font_resolver,
++        None,
++    )?;
++    assign_compound_owners(&mut entities);
++    assign_compound_owners(&mut blocks);
++    let mut out = format!("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n{header}0\nENDSEC\n");
++    table_section_to_dxf(&mut out, &tables, &handles);
++    if !blocks.is_empty() {
++        write_record_section(&mut out, "BLOCKS", &blocks);
++    }
++    write_record_section(&mut out, "ENTITIES", &entities);
++    out.push_str("0\nEOF\n");
++    let mut document = DxfReader::from_reader(Cursor::new(out.into_bytes()))?.read()?;
++    handles.apply_layouts(&mut document)?;
++    import_layouts::apply_defaults(&mut document);
++    metadata::restore(&mut document, &entities, &blocks, &tables[2])?;
++    document.version = DxfVersion::AC1009;
++    document.synchronize_handle_allocator();
++    Ok(document)
++}
++
++/// A value for the DXF bridge: one line, as text holds no line breaks.
++fn line(value: &str) -> String {
++    value.replace(['\r', '\n'], " ")
++}
++
++fn put(record: &mut EntityRecord, code: i32, value: impl ToString) {
++    record.pairs.push((code, line(&value.to_string())));
++}
++
++/// Little-endian reads that are `None` past the end of `data`.
++struct Bytes<'a> {
++    data: &'a [u8],
++    encoding: LegacyEncoding,
++}
++
++impl Bytes<'_> {
++    fn get(&self, at: usize, len: usize) -> Option<&[u8]> {
++        self.data.get(at..at.checked_add(len)?)
++    }
++    fn u8(&self, at: usize) -> Option<u8> {
++        self.data.get(at).copied()
++    }
++    fn i16(&self, at: usize) -> Option<i16> {
++        Some(i16::from_le_bytes(self.get(at, 2)?.try_into().ok()?))
++    }
++    fn u16(&self, at: usize) -> Option<u16> {
++        Some(u16::from_le_bytes(self.get(at, 2)?.try_into().ok()?))
++    }
++    fn u32(&self, at: usize) -> Option<u32> {
++        Some(u32::from_le_bytes(self.get(at, 4)?.try_into().ok()?))
++    }
++    fn f64(&self, at: usize) -> Option<f64> {
++        Some(f64::from_le_bytes(self.get(at, 8)?.try_into().ok()?)).filter(|v| v.is_finite())
++    }
++    /// A NUL-padded string of `len` bytes.
++    fn text(&self, at: usize, len: usize) -> Option<String> {
++        let bytes = self.get(at, len)?;
++        let end = bytes.iter().position(|b| *b == 0).unwrap_or(len);
++        Some(line(&decode_cif_escapes_in(
++            &self.encoding.decode_without_bom_handling(&bytes[..end]).0,
++            self.encoding,
++        )))
++    }
++}
++
++/// HEADER groups, each written only when its value lies within the header.
++#[derive(Default)]
++struct HeaderOut(String);
++
++impl HeaderOut {
++    fn var(&mut self, name: &str, groups: &[(i32, String)]) {
++        self.0.push_str(&format!("9\n${name}\n"));
++        for (code, value) in groups {
++            self.0.push_str(&format!("{code}\n{value}\n"));
++        }
++    }
++    fn point(&mut self, b: &Bytes, name: &str, at: usize, dims: usize) {
++        let values: Option<Vec<f64>> = (0..dims).map(|i| b.f64(at + 8 * i)).collect();
++        if let Some(values) = values {
++            let groups: Vec<_> = values
++                .iter()
++                .enumerate()
++                .map(|(i, v)| (10 + 10 * i as i32, v.to_string()))
++                .collect();
++            self.var(name, &groups);
++        }
++    }
++    fn double(&mut self, b: &Bytes, name: &str, at: usize) {
++        if let Some(v) = b.f64(at) {
++            self.var(name, &[(40, v.to_string())]);
++        }
++    }
++    fn short(&mut self, b: &Bytes, name: &str, at: usize) {
++        if let Some(v) = b.i16(at) {
++            self.var(name, &[(70, v.to_string())]);
++        }
++    }
++    fn byte(&mut self, b: &Bytes, name: &str, at: usize) {
++        if let Some(v) = b.u8(at) {
++            self.var(name, &[(70, v.to_string())]);
++        }
++    }
++    fn text(&mut self, b: &Bytes, name: &str, at: usize, len: usize) {
++        if let Some(v) = b.text(at, len) {
++            self.var(name, &[(1, v)]);
++        }
++    }
++    /// A table reference stored as a row index.
++    fn reference(&mut self, b: &Bytes, name: &str, at: usize, code: i32, rows: &[EntityRecord]) {
++        let row = b
++            .i16(at)
++            .and_then(|index| usize::try_from(index).ok())
++            .and_then(|index| rows.get(index));
++        if let Some(row) = row.filter(|row| !row.string(2).is_empty()) {
++            self.var(name, &[(code, row.string(2).to_owned())]);
++        }
++    }
++    /// A Julian date: day and milliseconds.
++    fn date(&mut self, b: &Bytes, name: &str, at: usize) {
++        if let (Some(day), Some(ms)) = (b.u32(at), b.u32(at + 4)) {
++            self.var(name, &[(40, (f64::from(day) + f64::from(ms) / 86_400_000.0).to_string())]);
++        }
++    }
++}
++
++// ---------------------------------------------------------------- sized records
++
++/// Table locators at 0x2c: row size, row count, flags, address (BLOCK, LAYER, STYLE, LTYPE, VIEW).
++const LOCATORS: usize = 0x2c;
++/// The first header variable, as in R10.
++const VARIABLES: usize = 0x5e;
++
++fn read_sized(
++    data: &[u8],
++    code_page: &str,
++    encoding: LegacyEncoding,
++    read: &mut EarlyRead,
++) -> Result<Parts> {
++    let file = Bytes { data, encoding };
++    let word = |at| file.u32(at).ok_or_else(|| invalid("Truncated pre-R10 DWG header"));
++    let entities_start = word(0x14)? as usize;
++    let entities_end = word(0x18)? as usize;
++    let blocks_start = word(0x1c)? as usize;
++    let blocks_size = (word(0x20)? & 0x3fff_ffff) as usize;
++    let extras_start = word(0x24)? as usize;
++    let extras_size = (word(0x28)? & 0x3fff_ffff) as usize;
++    if entities_start < VARIABLES || entities_start > data.len() || entities_end < entities_start {
++        return Err(invalid("Invalid pre-R10 DWG section addresses"));
++    }
++    // The header variables end where the entities start.
++    let header = Bytes {
++        data: &data[..entities_start],
++        encoding,
++    };
++
++    let mut tables: [Vec<EntityRecord>; 10] = std::array::from_fn(|_| Vec::new());
++    let locator = |index: usize| {
++        let at = LOCATORS + 10 * index;
++        Some((
++            usize::from(header.u16(at)?),
++            usize::from(header.u16(at + 2)?),
++            header.u32(at + 6)? as usize,
++        ))
++    };
++    // LTYPE first: LAYER rows name theirs by index.
++    for index in [3, 0, 1, 2] {
++        let Some((size, count, address)) = locator(index) else {
++            continue;
++        };
++        let names = entity_tables(&tables);
++        tables[index] = table_rows(&file, index, size, count, address, &names, read);
++    }
++    if let Some((_, count, _)) = locator(4).filter(|(_, count, _)| *count != 0) {
++        let s = if count == 1 { "" } else { "s" };
++        read.notes.push(format!(
++            "DWG: {count} saved view{s} of this drawing, older than Release 10, {} not read",
++            if count == 1 { "was" } else { "were" }
++        ));
++    }
++    number_anonymous_blocks(&mut tables[0]);
++    let names = ensure_table_defaults(entity_tables(&tables));
++
++    let mut section = |start: usize, size: usize, name: &str| -> SectionRecords {
++        let empty = SectionRecords {
++            base_address: start as u32,
++            ..SectionRecords::default()
++        };
++        if size == 0 {
++            return empty;
++        }
++        let Some(bytes) = start
++            .checked_add(size)
++            .and_then(|end| data.get(start..end.min(data.len())))
++            .filter(|_| u32::try_from(start + size).is_ok())
++        else {
++            read.notes.push(format!(
++                "DWG: the {name} of this drawing, older than Release 10, lie outside the file and were not read"
++            ));
++            return empty;
++        };
++        let framed = framed_len(bytes);
++        if framed < size {
++            read.notes.push(format!(
++                "DWG: the {name} of this drawing, older than Release 10, could be read only up to byte {} of {size}",
++                framed
++            ));
++        }
++        let bytes = &bytes[..framed];
++        match decode_positioned(
++            bytes,
++            &names,
++            start as u32,
++            code_page,
++            Revision::Early,
++            Some(&mut read.skipped),
++        ) {
++            Ok(records) => {
++                read.records += records
++                    .iter()
++                    .filter(|r| r.record.as_ref().is_some_and(|r| r.kind != "JUMP"))
++                    .count();
++                SectionRecords {
++                    base_address: start as u32,
++                    size: framed as u32,
++                    records,
++                }
++            }
++            Err(error) => {
++                read.notes.push(format!(
++                    "DWG: the {name} of this drawing, older than Release 10, could not be read ({error})"
++                ));
++                empty
++            }
++        }
++    };
++    let entities = section(entities_start, entities_end - entities_start, "entities");
++    let blocks = section(blocks_start, blocks_size, "block definitions");
++    let extras = section(extras_start, extras_size, "moved entities");
++    read.records += read.skipped.len();
++    let linear = |s: &SectionRecords| -> Vec<EntityRecord> {
++        s.records.iter().filter_map(|r| r.record.clone()).collect()
++    };
++    let (mut entities, mut blocks) = match reassemble_sections(
++        entities.clone(),
++        blocks.clone(),
++        extras.clone(),
++    ) {
++        Ok(sections) => sections,
++        Err(error) => {
++            read.notes.push(format!(
++                "DWG: the links between moved records of this drawing, older than Release 10, could not be followed ({error}); its records were read in file order"
++            ));
++            let mut all = linear(&entities);
++            all.extend(linear(&extras));
++            (well_formed(all, false), well_formed(linear(&blocks), true))
++        }
++    };
++    // BLOCK records carry no name: the BLOCK table row names its offset.
++    let mut unnamed = 0;
++    for block in blocks.iter_mut().filter(|r| r.kind == "BLOCK") {
++        let row = tables[0].iter().find(|row| {
++            let offset = row.integer(90, -1) as u32 & 0x3fff_ffff;
++            blocks_start.checked_add(offset as usize).map(|a| a as u32) == block.native_address
++        });
++        let (name, flag) = match row {
++            Some(row) => (row.string(2).to_owned(), row.integer(70, 0) & 0x7f),
++            None => {
++                unnamed += 1;
++                (format!("UNNAMED{unnamed}"), 0)
++            }
++        };
++        block.pairs.retain(|(code, _)| *code != 2 && *code != 70);
++        block.pairs.push((2, name));
++        block.pairs.push((70, flag.to_string()));
++    }
++    for entity in entities.iter_mut().chain(blocks.iter_mut()) {
++        entity.native_address = None;
++    }
++
++    let mut h = HeaderOut::default();
++    let b = &header;
++    h.point(b, "INSBASE", 0x5e, 3);
++    h.point(b, "EXTMIN", 0x78, 3);
++    h.point(b, "EXTMAX", 0x90, 3);
++    h.point(b, "LIMMIN", 0xa8, 2);
++    h.point(b, "LIMMAX", 0xb8, 2);
++    h.point(b, "VIEWCTR", 0xc8, 2);
++    h.double(b, "VIEWSIZE", 0xe0);
++    h.short(b, "SNAPMODE", 0xe8);
++    h.point(b, "SNAPUNIT", 0xea, 2);
++    h.point(b, "SNAPBASE", 0xfa, 2);
++    h.short(b, "SNAPSTYLE", 0x112);
++    h.short(b, "SNAPISOPAIR", 0x114);
++    h.short(b, "GRIDMODE", 0x116);
++    h.point(b, "GRIDUNIT", 0x118, 2);
++    h.short(b, "ORTHOMODE", 0x128);
++    h.short(b, "REGENMODE", 0x12a);
++    h.short(b, "FILLMODE", 0x12c);
++    h.short(b, "QTEXTMODE", 0x12e);
++    h.short(b, "DRAGMODE", 0x130);
++    h.double(b, "LTSCALE", 0x132);
++    h.double(b, "TEXTSIZE", 0x13a);
++    h.double(b, "TRACEWID", 0x142);
++    h.reference(b, "CLAYER", 0x14a, 8, &tables[1]);
++    h.short(b, "LUNITS", 0x164);
++    h.short(b, "LUPREC", 0x166);
++    h.double(b, "SKETCHINC", 0x17a);
++    h.double(b, "FILLETRAD", 0x182);
++    h.short(b, "AUNITS", 0x18a);
++    h.short(b, "AUPREC", 0x18c);
++    h.reference(b, "TEXTSTYLE", 0x18e, 7, &tables[2]);
++    h.short(b, "OSMODE", 0x190);
++    h.short(b, "ATTMODE", 0x192);
++    h.text(b, "MENU", 0x194, 15);
++    for (i, name) in [
++        "DIMSCALE", "DIMASZ", "DIMEXO", "DIMDLI", "DIMEXE", "DIMTP", "DIMTM", "DIMTXT", "DIMCEN",
++        "DIMTSZ",
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        h.double(b, name, 0x1a3 + 8 * i);
++    }
++    for (i, name) in ["DIMTOL", "DIMLIM", "DIMTIH", "DIMTOH", "DIMSE1", "DIMSE2", "DIMTAD", "LIMCHECK"]
++        .into_iter()
++        .enumerate()
++    {
++        h.byte(b, name, 0x1f3 + i);
++    }
++    h.double(b, "ELEVATION", 0x229);
++    h.double(b, "THICKNESS", 0x231);
++    h.short(b, "BLIPMODE", 0x2e3);
++    // AC1003 and later.
++    h.byte(b, "DIMZIN", 0x2e5);
++    h.double(b, "DIMRND", 0x2e6);
++    h.double(b, "DIMDLE", 0x2ee);
++    h.text(b, "DIMBLK", 0x2f6, 33);
++    h.short(b, "COORDS", 0x319);
++    if let Some(color) = b.i16(0x31b) {
++        h.var("CECOLOR", &[(62, color.to_string())]);
++    }
++    h.date(b, "TDCREATE", 0x31f);
++    h.date(b, "TDUPDATE", 0x327);
++    h.short(b, "ANGDIR", 0x35b);
++    h.short(b, "PDMODE", 0x35d);
++    h.double(b, "PDSIZE", 0x35f);
++    h.double(b, "PLINEWID", 0x367);
++    for (i, name) in ["DIMALT", "DIMALTD", "DIMASO", "DIMSHO"].into_iter().enumerate() {
++        h.byte(b, name, 0x3a1 + i);
++    }
++    h.text(b, "DIMPOST", 0x3a5, 16);
++    h.text(b, "DIMAPOST", 0x3b5, 16);
++    h.double(b, "DIMALTF", 0x3c5);
++    h.double(b, "DIMLFAC", 0x3cd);
++    // AC1004.
++    h.short(b, "SPLINESEGS", 0x3d5);
++    h.short(b, "SPLFRAME", 0x3d7);
++    h.short(b, "ATTREQ", 0x3d9);
++    h.short(b, "ATTDIA", 0x3db);
++    h.double(b, "CHAMFERA", 0x3dd);
++    h.double(b, "CHAMFERB", 0x3e5);
++    h.short(b, "MIRRTEXT", 0x3ed);
++
++    entities.retain(|r| r.kind != "JUMP");
++    blocks.retain(|r| r.kind != "JUMP");
++    Ok(Parts {
++        tables,
++        entities,
++        blocks,
++        header: h.0,
++    })
++}
++
++/// How many leading bytes of a section are whole records (type, flag, size ≥ 8 that fits).
++fn framed_len(bytes: &[u8]) -> usize {
++    let mut at = 0;
++    while let Some(head) = bytes.get(at..at + 4) {
++        let size = usize::from(u16::from_le_bytes([head[2], head[3]]));
++        if size < 8 || at + size > bytes.len() {
++            break;
++        }
++        at += size;
++    }
++    at
++}
++
++/// Records in file order, without what doesn't nest: a vertex or attribute outside its
++/// sequence, a sequence without its end, an entity outside a block definition.
++fn well_formed(records: Vec<EntityRecord>, blocks: bool) -> Vec<EntityRecord> {
++    let mut out = Vec::new();
++    let mut block: Option<Vec<EntityRecord>> = None;
++    let mut sequence: Option<Vec<EntityRecord>> = None;
++    for record in records {
++        let target = |block: &mut Option<Vec<EntityRecord>>, out: &mut Vec<EntityRecord>, items| {
++            match block {
++                Some(b) => b.extend(items),
++                None if !blocks => out.extend(items),
++                None => {}
++            }
++        };
++        match record.kind.as_str() {
++            "JUMP" => {}
++            "BLOCK" if blocks => {
++                sequence = None;
++                block = Some(vec![record]);
++            }
++            "ENDBLK" => {
++                sequence = None;
++                if let Some(mut b) = block.take() {
++                    b.push(record);
++                    out.extend(b);
++                }
++            }
++            "VERTEX" | "ATTRIB" => {
++                if let Some(s) = sequence.as_mut() {
++                    s.push(record);
++                }
++            }
++            "SEQEND" => {
++                if let Some(mut s) = sequence.take() {
++                    s.push(record);
++                    target(&mut block, &mut out, s);
++                }
++            }
++            kind => {
++                sequence = None;
++                if kind == "POLYLINE" || kind == "INSERT" && record.integer(66, 0) != 0 {
++                    sequence = Some(vec![record]);
++                } else {
++                    target(&mut block, &mut out, vec![record]);
++                }
++            }
++        }
++    }
++    out
++}
++
++/// Table rows: flag, name (32 bytes) and the R10 fields. Rows that don't fit are left out
++/// with a note; a deleted row keeps its slot so indexes stay aligned.
++fn table_rows(
++    file: &Bytes,
++    index: usize,
++    size: usize,
++    count: usize,
++    address: usize,
++    names: &super::entities::EntityTables,
++    read: &mut EarlyRead,
++) -> Vec<EntityRecord> {
++    let table = super::header::TABLE_NAMES[index];
++    let needed = match index {
++        0 | 1 => 37,
++        2 => 130,
++        3 => 187,
++        _ => return Vec::new(),
++    };
++    if count == 0 {
++        return Vec::new();
++    }
++    if size < needed || size.checked_mul(count).and_then(|n| n.checked_add(address)).map_or(true, |end| end > file.data.len()) {
++        read.notes.push(format!(
++            "DWG: the {table} table of this drawing, older than Release 10, could not be read"
++        ));
++        return Vec::new();
++    }
++    (0..count)
++        .map(|row| {
++            let at = address + row * size;
++            let b = Bytes {
++                data: &file.data[at..at + size],
++                encoding: file.encoding,
++            };
++            let flag = b.u8(0).unwrap_or(0);
++            let mut r = EntityRecord::new(if index == 0 { "BLOCK_RECORD" } else { table });
++            put(&mut r, 2, b.text(1, 32).unwrap_or_default());
++            put(&mut r, 70, flag);
++            let d = |at| b.f64(at).unwrap_or(0.0);
++            match index {
++                0 => {
++                    let offset = b.u32(33).unwrap_or(0);
++                    put(&mut r, 90, offset);
++                    r.native_block_tag = Some(offset & 0xff00_0000);
++                }
++                1 => {
++                    put(&mut r, 62, b.i16(33).unwrap_or(7));
++                    let linetype = super::tables::linetype_name(names, b.i16(35).unwrap_or(0))
++                        .unwrap_or("CONTINUOUS");
++                    put(&mut r, 6, linetype);
++                }
++                2 => {
++                    put(&mut r, 40, d(33));
++                    put(&mut r, 41, d(41));
++                    put(&mut r, 50, d(49).to_degrees());
++                    put(&mut r, 71, b.u8(57).unwrap_or(0));
++                    put(&mut r, 42, d(58));
++                    put(&mut r, 3, b.text(66, 64).unwrap_or_default());
++                    put(&mut r, 4, b.text(130, 64).unwrap_or_default());
++                }
++                _ => {
++                    put(&mut r, 3, b.text(33, 48).unwrap_or_default());
++                    put(&mut r, 72, b.u8(81).unwrap_or(65));
++                    let dashes = b.u8(82).unwrap_or(0).min(12);
++                    put(&mut r, 73, dashes);
++                    put(&mut r, 40, d(83));
++                    for dash in 0..usize::from(dashes) {
++                        put(&mut r, 49, d(91 + 8 * dash));
++                    }
++                }
++            }
++            r
++        })
++        .collect()
++}
++
++/// Anonymous block rows share a name (`*D` for each dimension's block); the drawing
++/// numbers them `*D0`, `*D1`, … in table order, as the DXF files of the same drawings do.
++fn number_anonymous_blocks(rows: &mut [EntityRecord]) {
++    let mut next: HashMap<String, usize> = HashMap::new();
++    for row in rows.iter_mut() {
++        let name = row.string(2).to_owned();
++        if name.len() == 2 && name.starts_with('*') {
++            let n = next.entry(name.to_ascii_uppercase()).or_default();
++            row.pairs.retain(|(code, _)| *code != 2);
++            row.pairs.push((2, format!("{name}{n}")));
++            *n += 1;
++        }
++    }
++}
++
++// ---------------------------------------------------------------- AutoCAD 1.x
++
++/// Where AutoCAD 1.x entity records start.
++const INLINE_ENTITIES: usize = 0x202;
++/// The layer colours: 128 shorts, 255 for an unused layer.
++const INLINE_LAYER_COLORS: usize = 0xc8;
++
++fn read_inline(data: &[u8], encoding: LegacyEncoding, read: &mut EarlyRead) -> Result<Parts> {
++    let file = Bytes { data, encoding };
++    if data.len() < INLINE_ENTITIES {
++        return Err(invalid("Truncated AutoCAD 1.x DWG header"));
++    }
++    let declared_end = file.u32(0x24).unwrap_or(0) as usize;
++    let end = if (INLINE_ENTITIES..=data.len()).contains(&declared_end) {
++        declared_end
++    } else {
++        data.len()
++    };
++    let mut at = INLINE_ENTITIES;
++    let mut entities = Vec::new();
++    let mut blocks = Vec::new();
++    let mut in_block = false;
++    let mut layers: Vec<i16> = vec![0];
++    let mut shape_files: Vec<String> = Vec::new();
++    let mut block_names: Vec<String> = Vec::new();
++    while at < end {
++        let Some((record, next)) = inline_record(&file, at) else {
++            read.notes.push(format!(
++                "DWG: the entities of this drawing, older than Release 10, could be read only up to byte {} of {}",
++                at - INLINE_ENTITIES,
++                end - INLINE_ENTITIES
++            ));
++            break;
++        };
++        at = next;
++        read.records += 1;
++        let Some((mut record, layer)) = record else {
++            continue; // deleted
++        };
++        if !layers.contains(&layer) {
++            layers.push(layer);
++        }
++        put(&mut record, 8, layer);
++        match record.kind.as_str() {
++            "BLOCK" => {
++                if in_block {
++                    blocks.push(EntityRecord::new("ENDBLK"));
++                }
++                in_block = true;
++                if !block_names.iter().any(|n| n.eq_ignore_ascii_case(record.string(2))) {
++                    block_names.push(record.string(2).to_owned());
++                }
++                blocks.push(record);
++            }
++            "ENDBLK" => {
++                if in_block {
++                    blocks.push(record);
++                    in_block = false;
++                }
++            }
++            "LOAD" => {
++                shape_files.push(record.string(1).to_owned());
++                entities.push(record);
++            }
++            _ if in_block => blocks.push(record),
++            _ => entities.push(record),
++        }
++    }
++    if in_block {
++        blocks.push(EntityRecord::new("ENDBLK"));
++    }
++    let mut tables: [Vec<EntityRecord>; 10] = std::array::from_fn(|_| Vec::new());
++    for name in &block_names {
++        let mut row = EntityRecord::new("BLOCK_RECORD");
++        put(&mut row, 2, name);
++        put(&mut row, 70, 0);
++        tables[0].push(row);
++    }
++    layers.sort_unstable();
++    for layer in layers {
++        let color = usize::try_from(layer)
++            .ok()
++            .filter(|layer| *layer < 128)
++            .and_then(|layer| file.i16(INLINE_LAYER_COLORS + 2 * layer))
++            .filter(|color| (1..255).contains(color))
++            .unwrap_or(7);
++        let mut row = EntityRecord::new("LAYER");
++        put(&mut row, 2, layer);
++        put(&mut row, 70, 0);
++        put(&mut row, 62, color);
++        put(&mut row, 6, "CONTINUOUS");
++        tables[1].push(row);
++    }
++    let text_size = file.f64(0xb4).unwrap_or(0.2);
++    let style = |name: &str, flag: u8, font: &str| {
++        let mut row = EntityRecord::new("STYLE");
++        put(&mut row, 2, name);
++        put(&mut row, 70, flag);
++        for (code, value) in [(40, 0.0), (41, 1.0), (50, 0.0)] {
++            put(&mut row, code, value);
++        }
++        put(&mut row, 71, 0);
++        put(&mut row, 42, text_size);
++        put(&mut row, 3, font);
++        put(&mut row, 4, "");
++        row
++    };
++    tables[2].push(style("STANDARD", 0, "txt"));
++    for file in &shape_files {
++        tables[2].push(style("", 1, file));
++    }
++    let mut continuous = EntityRecord::new("LTYPE");
++    for (code, value) in [(2, "CONTINUOUS"), (70, "0"), (3, "Solid line"), (72, "65"), (73, "0"), (40, "0")] {
++        put(&mut continuous, code, value);
++    }
++    tables[3].push(continuous);
++    // A SHAPE names its shape file by load order.
++    for shape in entities.iter_mut().chain(blocks.iter_mut()).filter(|r| r.kind == "SHAPE") {
++        let loaded = shape.native_shape_style.map_or(0, usize::from) + 1;
++        shape.native_shape_style = Some(if loaded < tables[2].len() { loaded as u8 } else { 0 });
++    }
++
++    let mut h = HeaderOut::default();
++    let b = &file;
++    h.point(b, "EXTMIN", 0x2a, 3);
++    h.point(b, "EXTMAX", 0x42, 3);
++    h.point(b, "LIMMIN", 0x5a, 2);
++    h.point(b, "LIMMAX", 0x6a, 2);
++    h.point(b, "VIEWCTR", 0x7a, 2);
++    h.double(b, "VIEWSIZE", 0x92);
++    h.short(b, "SNAPMODE", 0x9a);
++    if let Some(snap) = b.f64(0x9c) {
++        h.var("SNAPUNIT", &[(10, snap.to_string()), (20, snap.to_string())]);
++    }
++    h.short(b, "GRIDMODE", 0xa4);
++    if let Some(grid) = b.f64(0xa6) {
++        h.var("GRIDUNIT", &[(10, grid.to_string()), (20, grid.to_string())]);
++    }
++    h.short(b, "ORTHOMODE", 0xae);
++    h.short(b, "FILLMODE", 0xb0);
++    h.double(b, "TEXTSIZE", 0xb4);
++    h.double(b, "TRACEWID", 0xbc);
++    if let Some(layer) = b.i16(0xc4).filter(|l| tables[1].iter().any(|r| r.string(2) == l.to_string())) {
++        h.var("CLAYER", &[(8, layer.to_string())]);
++    }
++    Ok(Parts {
++        tables,
++        entities,
++        blocks,
++        header: h.0,
++    })
++}
++
++/// One AutoCAD 1.x record at `at`: the record and its layer (`None` when deleted), and
++/// where the next starts; `None` when the type is unknown or the data runs out.
++fn inline_record(b: &Bytes, at: usize) -> Option<(Option<(EntityRecord, i16)>, usize)> {
++    let kind = b.i16(at)?;
++    let layer = b.i16(at + 2)?;
++    let mut pos = at + 4;
++    let mut doubles = |n: usize, pos: &mut usize| -> Option<Vec<f64>> {
++        let v = (0..n).map(|i| b.f64(*pos + 8 * i)).collect::<Option<Vec<_>>>()?;
++        *pos += 8 * n;
++        Some(v)
++    };
++    let string = |pos: &mut usize| -> Option<String> {
++        let len = usize::from(b.u16(*pos)?);
++        let s = b.text(*pos + 2, len)?;
++        *pos += 2 + len;
++        Some(s)
++    };
++    let name = match kind.unsigned_abs() {
++        1 => "LINE",
++        2 => "POINT",
++        3 => "CIRCLE",
++        4 => "SHAPE",
++        5 => "REPEAT",
++        6 => "ENDREP",
++        7 => "TEXT",
++        8 => "ARC",
++        9 => "TRACE",
++        10 => "LOAD",
++        11 => "SOLID",
++        12 => "BLOCK",
++        13 => "ENDBLK",
++        14 => "INSERT",
++        _ => return None,
++    };
++    let mut r = EntityRecord::new(name);
++    let point = |r: &mut EntityRecord, code: i32, x: f64, y: f64| {
++        put(r, code, x);
++        put(r, code + 10, y);
++        put(r, code + 20, 0.0);
++    };
++    match name {
++        "LINE" => {
++            let v = doubles(4, &mut pos)?;
++            point(&mut r, 10, v[0], v[1]);
++            point(&mut r, 11, v[2], v[3]);
++        }
++        "POINT" => {
++            let v = doubles(2, &mut pos)?;
++            point(&mut r, 10, v[0], v[1]);
++        }
++        "CIRCLE" | "ARC" => {
++            let v = doubles(if name == "ARC" { 5 } else { 3 }, &mut pos)?;
++            point(&mut r, 10, v[0], v[1]);
++            put(&mut r, 40, v[2]);
++            if name == "ARC" {
++                put(&mut r, 50, v[3].to_degrees());
++                put(&mut r, 51, v[4].to_degrees());
++            }
++        }
++        "SHAPE" => {
++            let v = doubles(4, &mut pos)?;
++            let number = b.u8(pos)?;
++            let file = b.u8(pos + 1)?;
++            pos += 2;
++            point(&mut r, 10, v[0], v[1]);
++            put(&mut r, 40, v[2]);
++            put(&mut r, 50, v[3].to_degrees());
++            put(&mut r, 70, number);
++            put(&mut r, 2, number);
++            r.native_shape_style = Some(file);
++        }
++        "REPEAT" | "ENDBLK" => {}
++        "ENDREP" => {
++            let (columns, rows) = (b.i16(pos)?, b.i16(pos + 2)?);
++            pos += 4;
++            let v = doubles(2, &mut pos)?;
++            put(&mut r, 70, columns);
++            put(&mut r, 71, rows);
++            put(&mut r, 40, v[0]);
++            put(&mut r, 41, v[1]);
++        }
++        "TEXT" => {
++            let v = doubles(4, &mut pos)?;
++            point(&mut r, 10, v[0], v[1]);
++            put(&mut r, 40, v[2]);
++            put(&mut r, 50, v[3].to_degrees());
++            put(&mut r, 1, string(&mut pos)?);
++        }
++        "TRACE" | "SOLID" => {
++            let v = doubles(8, &mut pos)?;
++            for corner in 0..4 {
++                point(&mut r, 10 + corner as i32, v[2 * corner], v[2 * corner + 1]);
++            }
++        }
++        "LOAD" => put(&mut r, 1, string(&mut pos)?),
++        "BLOCK" => {
++            let name = string(&mut pos)?;
++            let v = doubles(2, &mut pos)?;
++            put(&mut r, 2, name);
++            put(&mut r, 70, 0);
++            point(&mut r, 10, v[0], v[1]);
++        }
++        _ => {
++            // INSERT
++            let name = string(&mut pos)?;
++            let v = doubles(5, &mut pos)?;
++            put(&mut r, 2, name);
++            point(&mut r, 10, v[0], v[1]);
++            put(&mut r, 41, v[2]);
++            put(&mut r, 42, v[3]);
++            put(&mut r, 50, v[4].to_degrees());
++        }
++    }
++    Some(((kind > 0).then_some((r, layer)), pos))
++}
++
++#[cfg(test)]
++#[path = "early_tests.rs"]
++mod tests;
+diff --git a/src/io/dwg/r12/early_tests.rs b/src/io/dwg/r12/early_tests.rs
+new file mode 100644
+index 0000000..50d2248
+--- /dev/null
++++ b/src/io/dwg/r12/early_tests.rs
+@@ -0,0 +1,339 @@
++//! Pre-R10 reading on self-made drawings in the layouts `early` describes, and (when
++//! `ACADRUST_PRE_R10_SAMPLES` names a folder of sample drawings with their DXF exports)
++//! against those samples.
++
++use super::*;
++use crate::entities::EntityType;
++use crate::io::dwg::{DwgReadOptions, DwgReader};
++
++fn d(out: &mut Vec<u8>, v: f64) {
++    out.extend(v.to_le_bytes());
++}
++fn s(out: &mut Vec<u8>, v: i16) {
++    out.extend(v.to_le_bytes());
++}
++
++/// One sized entity record: type, flag, size, layer 0, options, data.
++fn record(kind: u8, flag: u8, opts: u16, data: &[u8]) -> Vec<u8> {
++    let mut r = vec![kind, flag];
++    r.extend(((8 + data.len()) as u16).to_le_bytes());
++    r.extend(0i16.to_le_bytes());
++    r.extend(opts.to_le_bytes());
++    r.extend(data);
++    r
++}
++
++fn doubles(values: &[f64]) -> Vec<u8> {
++    let mut out = Vec::new();
++    for v in values {
++        d(&mut out, *v);
++    }
++    out
++}
++
++fn text(out: &mut Vec<u8>, value: &str, len: usize) {
++    let mut bytes = value.as_bytes().to_vec();
++    bytes.resize(len, 0);
++    out.extend(bytes);
++}
++
++/// A sized-record drawing (`stamp` AC2.10, AC1003 or AC1004): LINE, 3DLINE, CIRCLE, a
++/// POLYLINE with two vertices, an INSERT of `B1`, a 3DFACE with options no sample had (left
++/// out), and a block `B1` holding a LINE.
++fn sized(stamp: &[u8; 6]) -> Vec<u8> {
++    let extra = usize::from(stamp == b"AC1003");
++    let style_size = if stamp == b"AC2.10" { 130 } else { 194 };
++    let header_end = 0x200usize;
++    let mut entities = Vec::new();
++    entities.extend(record(1, 0, 0, &doubles(&[1., 2., 3., 4.])));
++    entities.extend(record(21, 0, 2, &doubles(&[5., 9., 6., 10., 1.])));
++    entities.extend(record(3, 1, 0, &[&[3u8][..], &doubles(&[3., 1., 1.5])].concat()));
++    let polyline = header_end + entities.len();
++    entities.extend(record(19, 0x80, 0, &[]));
++    entities.extend(record(20, 0, 0, &doubles(&[0., 0.])));
++    entities.extend(record(20, 0, 0, &doubles(&[2., 0.])));
++    entities.extend(record(17, 0, 0, &(polyline as u32).to_le_bytes()));
++    let mut insert = 0i16.to_le_bytes().to_vec();
++    insert.extend(doubles(&[6., 1., 0.5, 0.5, std::f64::consts::FRAC_PI_6]));
++    entities.extend(record(14, 0, 7, &insert));
++    entities.extend(record(22, 0, 1, &doubles(&[0.; 9])));
++    let entities_end = header_end + entities.len();
++    let mut tables = Vec::new();
++    let ltype_at = entities_end;
++    text(&mut tables, "", 0);
++    tables.push(0);
++    text(&mut tables, "CONTINUOUS", 32);
++    text(&mut tables, "Solid line", 48);
++    tables.extend([65, 0]);
++    tables.extend(doubles(&[0.; 13]));
++    tables.resize(187 + extra, 0);
++    let block_at = ltype_at + tables.len();
++    tables.push(0);
++    text(&mut tables, "B1", 32);
++    tables.extend(0x4000_0000u32.to_le_bytes());
++    tables.resize(tables.len() + extra, 0);
++    let layer_at = ltype_at + tables.len();
++    tables.push(0);
++    text(&mut tables, "0", 32);
++    s(&mut tables, 5);
++    s(&mut tables, 0);
++    tables.resize(tables.len() + extra, 0);
++    let style_at = ltype_at + tables.len();
++    let start = tables.len();
++    tables.push(0);
++    text(&mut tables, "STANDARD", 32);
++    tables.extend(doubles(&[0., 1., 0.]));
++    tables.push(0);
++    tables.extend(doubles(&[0.2]));
++    text(&mut tables, "txt", 64);
++    tables.resize(start + style_size, 0);
++    let blocks_start = ltype_at + tables.len();
++    let mut blocks = Vec::new();
++    blocks.extend(record(12, 0, 0, &doubles(&[0., 0.])));
++    blocks.extend(record(1, 0, 0, &doubles(&[0., 0., 1., 1.])));
++    blocks.extend(record(13, 0, 0, &[]));
++
++    let mut file = vec![0u8; header_end];
++    file[..6].copy_from_slice(stamp);
++    for (i, v) in [header_end, entities_end, blocks_start, blocks.len(), 0, 0].into_iter().enumerate() {
++        file[0x14 + 4 * i..0x18 + 4 * i].copy_from_slice(&(v as u32).to_le_bytes());
++    }
++    for (i, (size, count, at)) in [
++        (37 + extra, 1, block_at),
++        (37 + extra, 1, layer_at),
++        (style_size, 1, style_at),
++        (187 + extra, 1, ltype_at),
++        (91 + extra, 0, blocks_start),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let o = 0x2c + 10 * i;
++        file[o..o + 2].copy_from_slice(&(size as u16).to_le_bytes());
++        file[o + 2..o + 4].copy_from_slice(&(count as u16).to_le_bytes());
++        file[o + 6..o + 10].copy_from_slice(&(at as u32).to_le_bytes());
++    }
++    // EXTMIN, EXTMAX, LTSCALE
++    file[0x78..0x90].copy_from_slice(&doubles(&[-1., -2., 0.]));
++    file[0x90..0xa8].copy_from_slice(&doubles(&[10., 20., 0.]));
++    file[0x132..0x13a].copy_from_slice(&doubles(&[2.5]));
++    file.extend(entities);
++    file.extend(tables);
++    file.extend(blocks);
++    file
++}
++
++/// An AutoCAD 1.x drawing: POINT and TEXT on layer 1 (colour 3), a deleted LINE, block
++/// BLOCK1 (one LINE) defined inline, its INSERT, LOAD of a shape file and a SHAPE.
++fn inline() -> Vec<u8> {
++    let mut file = vec![0u8; INLINE_ENTITIES];
++    file[..6].copy_from_slice(b"AC1.40");
++    file[0x2a..0x5a].copy_from_slice(&doubles(&[0., 0., 0., 8., 8., 0.]));
++    file[0xb4..0xbc].copy_from_slice(&doubles(&[0.75]));
++    file[0xc4..0xc6].copy_from_slice(&1i16.to_le_bytes());
++    for layer in 0..128 {
++        let color: i16 = if layer == 1 { 3 } else if layer == 0 { 0 } else { 255 };
++        file[0xc8 + 2 * layer..0xca + 2 * layer].copy_from_slice(&color.to_le_bytes());
++    }
++    let rec = |file: &mut Vec<u8>, kind: i16, body: &[u8]| {
++        s(file, kind);
++        s(file, 1);
++        file.extend(body);
++    };
++    let string = |v: &str| {
++        let mut out = (v.len() as u16).to_le_bytes().to_vec();
++        out.extend(v.as_bytes());
++        out
++    };
++    rec(&mut file, 2, &doubles(&[1., 2.]));
++    rec(&mut file, 7, &[doubles(&[1., 4., 0.75, 0.]), string("FOO")].concat());
++    rec(&mut file, -1, &doubles(&[6., 1., 7., 2.]));
++    rec(&mut file, 12, &[string("BLOCK1"), doubles(&[6., 1.])].concat());
++    rec(&mut file, 1, &doubles(&[6., 1., 7., 2.]));
++    rec(&mut file, 13, &[]);
++    rec(&mut file, 14, &[string("BLOCK1"), doubles(&[6., 1., 0.5, 0.5, std::f64::consts::FRAC_PI_6])].concat());
++    rec(&mut file, 10, &string("ES"));
++    rec(&mut file, 4, &[doubles(&[6., 6., 1., 0.]), vec![131, 0]].concat());
++    rec(&mut file, 8, &doubles(&[5., 5., 1., 3. * std::f64::consts::FRAC_PI_2, 0.]));
++    let end = file.len() as u32;
++    file[0x24..0x28].copy_from_slice(&end.to_le_bytes());
++    file
++}
++
++fn kinds(document: &CadDocument) -> Vec<&'static str> {
++    let mut kinds: Vec<_> = document
++        .model_space_entities()
++        .map(|e| match e {
++            EntityType::Line(_) => "LINE",
++            EntityType::Circle(_) => "CIRCLE",
++            EntityType::Arc(_) => "ARC",
++            EntityType::Point(_) => "POINT",
++            EntityType::Text(_) => "TEXT",
++            EntityType::Insert(_) => "INSERT",
++            EntityType::Shape(_) => "SHAPE",
++            EntityType::Polyline2D(_) | EntityType::Polyline3D(_) | EntityType::LwPolyline(_) => "POLYLINE",
++            other => {
++                eprintln!("other: {other:?}");
++                "other"
++            }
++        })
++        .collect();
++    kinds.sort_unstable();
++    kinds
++}
++
++#[test]
++fn sized_record_drawings_of_each_sampled_layout_read() {
++    for stamp in [b"AC2.10", b"AC1003", b"AC1004"] {
++        let (document, read) = read_document(&sized(stamp), None, None).unwrap();
++        let name = String::from_utf8_lossy(stamp);
++        assert_eq!(kinds(&document), ["CIRCLE", "INSERT", "LINE", "LINE", "POLYLINE"], "{name}");
++        assert_eq!(document.entities().count(), 6, "{name}: and B1's LINE");
++        // The 3DFACE with options no sample showed is left out, and counted.
++        assert_eq!(read.skipped.len(), 1, "{name}");
++        assert_eq!(read.skipped[0].0, "3DFACE");
++        // Nine in the entities section (the 3DFACE included), three in the block section.
++        assert_eq!(read.records, 12, "{name}");
++        let lines: Vec<_> = document
++            .entities()
++            .filter_map(|e| match e {
++                EntityType::Line(l) => Some(l),
++                _ => None,
++            })
++            .collect();
++        assert!(lines.iter().any(|l| l.start.x == 1. && l.start.y == 2. && l.end.x == 3. && l.end.y == 4. && l.end.z == 0.));
++        // A 3DLINE keeps the Z its options say it has.
++        assert!(lines.iter().any(|l| l.start.x == 5. && l.end.y == 10. && l.end.z == 1.));
++        let circle = document.entities().find_map(|e| match e {
++            EntityType::Circle(c) => Some(c),
++            _ => None,
++        });
++        assert_eq!(circle.unwrap().radius, 1.5);
++        assert_eq!(circle.unwrap().common.color.index(), Some(3));
++        let insert = document.entities().find_map(|e| match e {
++            EntityType::Insert(i) => Some(i),
++            _ => None,
++        });
++        let insert = insert.unwrap();
++        assert_eq!(insert.block_name, "B1");
++        assert!((insert.rotation.to_degrees() - 30.).abs() < 1e-9 || (insert.rotation - 30.).abs() < 1e-9);
++        assert!(document.block_records.get("B1").is_some(), "{name}");
++        assert_eq!(document.layers.get("0").unwrap().color.index(), Some(5));
++        assert_eq!(document.header.linetype_scale, 2.5, "{name}");
++        assert_eq!(document.header.model_space_extents_max.y, 20., "{name}");
++    }
++}
++
++#[test]
++fn autocad_1x_drawings_read_with_inline_blocks_and_numbered_layers() {
++    let (document, read) = read_document(&inline(), None, None).unwrap();
++    // "other" is the LOAD (a shape file to load), kept as a legacy entity.
++    assert_eq!(kinds(&document), ["ARC", "INSERT", "POINT", "SHAPE", "TEXT", "other"]);
++    assert_eq!(document.entities().count(), 7, "the six in model space and BLOCK1's LINE");
++    assert!(read.skipped.is_empty());
++    assert_eq!(read.records, 10);
++    assert_eq!(document.layers.get("1").unwrap().color.index(), Some(3));
++    assert_eq!(document.header.current_layer_name, "1");
++    assert_eq!(document.header.text_height, 0.75);
++    let block = document.block_records.get("BLOCK1").unwrap();
++    assert_eq!(block.entity_handles.len(), 1);
++    let arc = document.entities().find_map(|e| match e {
++        EntityType::Arc(a) => Some(a),
++        _ => None,
++    });
++    let arc = arc.unwrap();
++    assert!((arc.start_angle.to_degrees() - 270.).abs() < 1e-9 || (arc.start_angle - 270.).abs() < 1e-9);
++}
++
++#[test]
++fn the_dwg_reader_dispatches_every_early_stamp_and_refuses_none_with_a_panic() {
++    for (stamp, file) in [("AC1.40", inline()), ("AC2.10", sized(b"AC2.10")), ("AC1004", sized(b"AC1004"))] {
++        let outcome = DwgReader::from_stream_with_options(std::io::Cursor::new(file), DwgReadOptions::failsafe())
++            .read_with_stats()
++            .unwrap();
++        assert!(outcome.stats.record_stream_read, "{stamp}");
++        assert!(outcome.document.entities().count() >= 5, "{stamp}");
++    }
++    assert!(is_early(b"AC1.50") && is_early(b"AC2.22") && is_early(b"AC1001"));
++    assert!(!is_early(b"AC1006") && !is_early(b"AC1.4x") && !is_early(b"AC1009"));
++}
++
++/// Every truncation and a spread of bit flips of each fixture reads or fails, never panics.
++#[test]
++fn damaged_early_drawings_never_panic() {
++    for file in [inline(), sized(b"AC2.10"), sized(b"AC1003"), sized(b"AC1004")] {
++        for len in 0..file.len() {
++            let _ = read_document(&file[..len], None, None);
++        }
++        for at in (0..file.len()).step_by(3) {
++            for bit in [0, 3, 7] {
++                let mut damaged = file.clone();
++                damaged[at] ^= 1 << bit;
++                let _ = read_document(&damaged, None, None);
++            }
++        }
++    }
++}
++
++/// With `ACADRUST_PRE_R10_SAMPLES` set to a folder holding `r2.10/`, `r2.6/` and `r9/`
++/// sample drawings beside DXF exports of the same drawings, each drawing reads with the
++/// DXF's entity count, and nothing is left out.
++#[test]
++fn sample_drawings_match_their_dxf_exports() {
++    let Some(root) = std::env::var_os("ACADRUST_PRE_R10_SAMPLES") else {
++        return;
++    };
++    let root = std::path::PathBuf::from(root);
++    for name in ["r2.10/entities", "r2.10/block", "r2.6/entities", "r2.6/dim", "r9/entities"] {
++        let dwg = std::fs::read(root.join(format!("{name}.dwg"))).unwrap();
++        let (document, read) = read_document(&dwg, None, None).unwrap();
++        assert!(read.skipped.is_empty() && read.notes.is_empty(), "{name}: {read:?}");
++        let dxf = crate::io::dxf::DxfReader::from_file(root.join(format!("{name}.dxf"))).unwrap().read().unwrap();
++        let count = |doc: &CadDocument| doc.entities().count();
++        assert_eq!(count(&document), count(&dxf), "{name}: entities");
++        let blocks = |doc: &CadDocument| {
++            let mut b: Vec<(String, usize)> = doc
++                .block_records
++                .iter()
++                .filter(|b| !b.name.starts_with("*Model") && !b.name.starts_with("*Paper"))
++                // Anonymous blocks (*D… for dimensions) are numbered by whoever writes them.
++                .map(|b| {
++                    let name = b.name.to_ascii_uppercase();
++                    let name = if name.starts_with('*') { name.chars().take(2).collect() } else { name };
++                    (name, b.entity_handles.len())
++                })
++                .collect();
++            b.sort();
++            b
++        };
++        assert_eq!(blocks(&document), blocks(&dxf), "{name}: blocks");
++        // The DXF exports print 6 decimals, and a Z (-1e20, "unset") the 2D drawing has not.
++        let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs().max(1.);
++        let (ours, theirs) = (&document.header, &dxf.header);
++        for (a, b) in [
++            (ours.model_space_extents_min.x, theirs.model_space_extents_min.x),
++            (ours.model_space_extents_min.y, theirs.model_space_extents_min.y),
++            (ours.model_space_extents_max.x, theirs.model_space_extents_max.x),
++            (ours.model_space_extents_max.y, theirs.model_space_extents_max.y),
++            (ours.model_space_limits_max.x, theirs.model_space_limits_max.x),
++            (ours.model_space_limits_max.y, theirs.model_space_limits_max.y),
++            (ours.text_height, theirs.text_height),
++        ] {
++            assert!(near(a, b), "{name}: {a} vs {b}");
++        }
++    }
++    let dwg = std::fs::read(root.join("r1.4/entities.dwg")).unwrap();
++    let (document, read) = read_document(&dwg, None, None).unwrap();
++    assert!(read.skipped.is_empty() && read.notes.is_empty(), "r1.4: {read:?}");
++    // The sample's listing: POINT, LINE, ARC, CIRCLE, TEXT, TRACE, REPEAT…ENDREP (a POINT),
++    // INSERT, LOAD, SHAPE, SOLID in model space; BLOCK1 holds one LINE.
++    assert_eq!(document.block_records.get("BLOCK1").unwrap().entity_handles.len(), 1);
++    assert_eq!(document.header.model_space_limits_max.x, 12.);
++    let mut found = kinds(&document);
++    found.dedup();
++    for kind in ["ARC", "CIRCLE", "INSERT", "LINE", "POINT", "SHAPE", "TEXT", "other"] {
++        assert!(found.contains(&kind), "r1.4: {kind} missing from {found:?}");
++    }
++    // Model space and BLOCK1 hold every entity.
++    assert_eq!(document.entities().count(), document.model_space_entities().count() + 1);
++}
+diff --git a/src/io/dwg/r12/entities.rs b/src/io/dwg/r12/entities.rs
+index 096e2b8..18ee755 100644
+--- a/src/io/dwg/r12/entities.rs
++++ b/src/io/dwg/r12/entities.rs
+@@ -832,6 +832,23 @@ pub(crate) fn decode_positioned_entities_for(
+     base_address: u32,
+     code_page: &str,
+     revision: Revision,
++) -> Result<Vec<PositionedRecord>> {
++    decode_positioned(bytes, tables, base_address, code_page, revision, None)
++}
++
++/// A record the lenient walk of [`decode_positioned`] couldn't decode: its type name and why.
++pub(crate) type SkippedRecord = (&'static str, String);
++
++/// Decode a section's records. With `skipped`, a record whose framing holds but whose
++/// contents don't decode is kept as an empty slot and listed there instead of failing the
++/// section.
++pub(crate) fn decode_positioned(
++    bytes: &[u8],
++    tables: &EntityTables,
++    base_address: u32,
++    code_page: &str,
++    revision: Revision,
++    mut skipped: Option<&mut Vec<SkippedRecord>>,
+ ) -> Result<Vec<PositionedRecord>> {
+     let section_size =
+         u32::try_from(bytes.len()).map_err(|_| invalid("R12 entity section size overflow"))?;
+@@ -854,8 +871,8 @@ pub(crate) fn decode_positioned_entities_for(
+         let is_jump = header[0] & 127 == 18;
+         let crc_offset = match revision {
+             // An R10 JUMP may carry unused bytes after its address.
+-            Revision::R10 if is_jump => 8.min(size),
+-            Revision::R10 => size,
++            Revision::R10 | Revision::Early if is_jump => 8.min(size),
++            Revision::R10 | Revision::Early => size,
+             Revision::R11R12 if is_jump => 8,
+             Revision::R11R12 => size - 2,
+         };
+@@ -889,7 +906,7 @@ pub(crate) fn decode_positioned_entities_for(
+         // still control flow and must be retained so the section walker can
+         // reach its target.
+         if !deleted || is_jump {
+-            let (mut record, owner) =
++            let decoded =
+                 decode_record_with_owner(&raw[..crc_offset], tables, code_page, revision).map_err(
+                     |error| {
+                         invalid(format!(
+@@ -898,7 +915,19 @@ pub(crate) fn decode_positioned_entities_for(
+                             u64::from(base_address) + offset as u64
+                         ))
+                     },
+-                )?;
++                );
++            let (mut record, owner) = match (decoded, skipped.as_deref_mut()) {
++                (Ok(decoded), _) => decoded,
++                // A lenient read keeps the slot (the framing holds) and says
++                // which record it couldn't decode.
++                (Err(error), Some(skipped)) => {
++                    skipped.push((type_name(header[0] & 127).unwrap_or("unknown"), error.to_string()));
++                    records.push(positioned);
++                    offset += size;
++                    continue;
++                }
++                (Err(error), None) => return Err(error),
++            };
+             record.native_address = Some(address);
+             positioned.sequence_owner = owner;
+             if is_jump {
+@@ -923,7 +952,9 @@ fn decode_record_with_owner(
+     code_page: &str,
+     revision: Revision,
+ ) -> Result<(EntityRecord, Option<u32>)> {
+-    let r10 = revision == Revision::R10;
++    // R10 and the releases before it share the record framing without CRCs.
++    let r10 = revision != Revision::R11R12;
++    let early = revision == Revision::Early;
+     let mut r = Reader::new(bytes, code_page);
+     let kind = r.byte()? & 127;
+     let flag = r.byte()?;
+@@ -965,7 +996,8 @@ fn decode_record_with_owner(
+         };
+         out.put(6, super::tables::linetype_name(t, index)?);
+     }
+-    let is3d = matches!(kind, 1 | 2 | 21 | 22);
++    // Before R10, LINE, POINT and 3DFACE have 2D points like the rest.
++    let is3d = matches!(kind, 1 | 2 | 21 | 22) && !early;
+     let elevation = if flag & 4 != 0 && !is3d {
+         r.double()?
+     } else {
+@@ -991,7 +1023,11 @@ fn decode_record_with_owner(
+     if flag & 128 != 0 && matches!(kind, 14 | 19) {
+         out.put(66, 1);
+     }
+-    let owner = decode_geometry(&mut r, &mut out, t, options, flag, elevation)?;
++    let owner = if early {
++        decode_early_geometry(&mut r, &mut out, t, options, flag, elevation)?
++    } else {
++        decode_geometry(&mut r, &mut out, t, options, flag, elevation)?
++    };
+     // Without a CRC, a record that is not used up exactly means the layout
+     // was misread.
+     if r10 && r.pos != bytes.len() {
+@@ -1218,7 +1254,7 @@ fn decode_geometry(
+                 }
+             }
+         }
+-        "DIMENSION" => decode_dimension(r, out, t, o, z)?,
++        "DIMENSION" => decode_dimension(r, out, t, o, z, false)?,
+         "VIEWPORT" => {
+             r.point(out, 10, true, 0.)?;
+             out.put(40, r.double()?);
+@@ -1240,15 +1276,61 @@ fn decode_geometry(
+     Ok(None)
+ }
+ 
++/// Geometry of a record before R10 ([`Revision::Early`]): R10's layouts with 2D points.
++/// Worked out from sample drawings of AutoCAD 2.10, 2.6 and Release 9 and the DXF files
++/// exported from them; a layout no sample showed is refused rather than guessed.
++fn decode_early_geometry(
++    r: &mut Reader<'_>,
++    out: &mut EntityRecord,
++    t: &EntityTables,
++    o: u16,
++    flag: u8,
++    z: f64,
++) -> Result<Option<u32>> {
++    let bit = |b| o & b != 0;
++    match out.kind.as_str() {
++        "LINE" => {
++            r.point(out, 10, false, z)?;
++            r.point(out, 11, false, z)?;
++        }
++        "POINT" => r.point(out, 10, false, z)?,
++        // Each end's Z is stored only when it is set (bits 1 and 2).
++        "3DLINE" => {
++            if o & !3 != 0 {
++                return Err(invalid(format!("Unsupported pre-R10 3DLINE options {o:#x}")));
++            }
++            for (code, b) in [(10, 1), (11, 2)] {
++                out.put(code, r.double()?);
++                out.put(code + 10, r.double()?);
++                out.put(code + 20, if bit(b) { r.double()? } else { z });
++            }
++        }
++        "3DFACE" => {
++            if o != 0 {
++                return Err(invalid(format!("Unsupported pre-R10 3DFACE options {o:#x}")));
++            }
++            for code in 10..=13 {
++                r.point(out, code, false, z)?;
++            }
++        }
++        "DIMENSION" => decode_dimension(r, out, t, o, z, true)?,
++        "VIEWPORT" => return Err(invalid("VIEWPORT before R10")),
++        _ => return decode_geometry(r, out, t, o, flag, z),
++    }
++    Ok(None)
++}
++
+ fn decode_dimension(
+     r: &mut Reader<'_>,
+     out: &mut EntityRecord,
+     t: &EntityTables,
+     o: u16,
+     z: f64,
++    early: bool,
+ ) -> Result<()> {
+     out.put(2, table_name(&t.blocks, r.short()?)?);
+-    r.point(out, 10, true, 0.)?;
++    // Before R10 every point of a dimension is 2D.
++    r.point(out, 10, !early, z)?;
+     r.point(out, 11, false, z)?;
+     if o & 1 != 0 {
+         r.point(out, 12, false, z)?;
+@@ -1261,7 +1343,7 @@ fn decode_dimension(
+     let subtype = flag & 7;
+     for (bit, code) in [(8, 13), (16, 14), (32, 15)] {
+         if o & bit != 0 {
+-            r.point(out, code, !(subtype == 3 && flag & 4 != 0), z)?;
++            r.point(out, code, !early && !(subtype == 3 && flag & 4 != 0), z)?;
+         }
+     }
+     if o & 64 != 0 {
+diff --git a/src/io/dwg/r12/header.rs b/src/io/dwg/r12/header.rs
+index 27b1ac8..13c5630 100644
+--- a/src/io/dwg/r12/header.rs
++++ b/src/io/dwg/r12/header.rs
+@@ -117,6 +117,10 @@ pub const TABLE_BEGIN: [[u8; 16]; 10] = [
+ /// word, no APPID/DIMSTYLE/VX tables and a one-byte entity linetype index.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum Revision {
++    /// AutoCAD 2.x and Releases 9 and earlier with sized records (AC2.10,
++    /// AC1001 … AC1005; see `early`): the R10 entity framing, with 2D points
++    /// where R10 has 3D ones.
++    Early,
+     R10,
+     R11R12,
+ }
+diff --git a/src/io/dwg/r12/mod.rs b/src/io/dwg/r12/mod.rs
+index ad46817..08780a1 100644
+--- a/src/io/dwg/r12/mod.rs
++++ b/src/io/dwg/r12/mod.rs
+@@ -1,5 +1,6 @@
+ //! Native pre-R13 (AC1009/R11-R12) DWG support, and reading of AC1006 (R10).
+ 
++pub mod early;
+ pub mod entities;
+ pub mod header;
+ mod import_handles;

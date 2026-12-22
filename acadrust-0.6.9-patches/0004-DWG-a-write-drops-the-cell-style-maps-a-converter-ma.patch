@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:51:07 +0900
+Subject: [PATCH] DWG: a write drops the cell style maps a converter marked as
+ made for a DXF
+
+A converter that reads an R2010+ DWG whose table styles keep their cell
+styles only in the style records, and writes it as DXF (which keeps
+them only in cell style maps named by the recompose record), marks the
+drawing with a root dictionary record (TABLE_STYLE_MAPS_MADE_KEY). A DWG
+write of a marked drawing drops the record and, for R2010+, the
+recompose record, the table styles' cell style maps and extension
+dictionaries left empty, so the DWG saved back from that DXF holds the
+same objects as the one it was read from.
+---
+ src/io/dwg/dwg_writer.rs | 59 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index afe8fc8..38c588a 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -1008,6 +1008,13 @@ pub(crate) fn prepare_table_keys(document: &mut std::borrow::Cow<'_, CadDocument
+ /// out, or edited, gets it made again) and the recompose record names those styles. A drawing
+ /// without the record gets no maps it didn't have.
+ fn prepare_table_style_roundtrip(document: &mut std::borrow::Cow<'_, CadDocument>) {
++    let made = document
++        .named_objects_dictionary()
++        .and_then(|dictionary| dictionary.get(TABLE_STYLE_MAPS_MADE_KEY));
++    if let Some(marker) = made {
++        drop_made_table_style_maps(document.to_mut(), marker);
++        return;
++    }
+     if document.version < DxfVersion::AC1024 {
+         return;
+     }
+@@ -1021,6 +1028,58 @@ fn prepare_table_style_roundtrip(document: &mut std::borrow::Cow<'_, CadDocument
+     crate::objects::prepare_table_recompose_data(document);
+ }
+ 
++/// Root dictionary record that says the drawing's cell style maps and recompose record were made
++/// only to carry its R2010+ cell styles through a DXF: a converter that reads an R2010+ DWG
++/// without them and writes it as DXF (which keeps cell styles only in those maps) adds it, so
++/// that the DWG written back from that DXF holds none of them, like the drawing it was read from.
++pub const TABLE_STYLE_MAPS_MADE_KEY: &str = "ACRUST_CELLSTYLEMAPS_MADE";
++
++/// A DWG write of a drawing with the [`TABLE_STYLE_MAPS_MADE_KEY`] record: the record goes, and
++/// for R2010+ (whose table style records hold the cell styles, restored from the maps when the
++/// DXF was read) the recompose record and the table styles' cell style maps go with it, as do
++/// extension dictionaries left empty. Before R2010 the maps are where the cell styles are kept.
++fn drop_made_table_style_maps(document: &mut CadDocument, marker: Handle) {
++    use crate::objects::ObjectType;
++    if let Some(dictionary) = document.named_objects_dictionary_mut() {
++        dictionary.remove(TABLE_STYLE_MAPS_MADE_KEY);
++    }
++    document.objects.remove(&marker);
++    if document.version < DxfVersion::AC1024 {
++        return;
++    }
++    let recompose = document
++        .named_objects_dictionary_mut()
++        .and_then(|dictionary| dictionary.remove("ACDB_RECOMPOSE_DATA"));
++    if let Some(record) = recompose {
++        document.objects.remove(&record);
++    }
++    let styles: Vec<Handle> = document
++        .objects
++        .iter()
++        .filter_map(|(handle, object)| matches!(object, ObjectType::TableStyle(_)).then_some(*handle))
++        .collect();
++    for style in styles {
++        let Some(dictionary) = document.extension_dictionary_handle(style) else {
++            continue;
++        };
++        let (map, empty) = match document.objects.get_mut(&dictionary) {
++            Some(ObjectType::Dictionary(entries)) => {
++                let map = entries.remove("ACAD_ROUNDTRIP_2008_TABLESTYLE_CELLSTYLEMAP");
++                (map, entries.is_empty())
++            }
++            _ => continue,
++        };
++        let Some(map) = map else {
++            continue;
++        };
++        document.objects.remove(&map);
++        if empty {
++            document.objects.remove(&dictionary);
++            document.xdic_by_handle.remove(&style);
++        }
++    }
++}
++
+ fn prepare_roundtrip_records(document: &mut std::borrow::Cow<'_, CadDocument>) {
+     use crate::objects::{ObjectType, XRecordValue};
+     if document.version < DxfVersion::AC1024 {

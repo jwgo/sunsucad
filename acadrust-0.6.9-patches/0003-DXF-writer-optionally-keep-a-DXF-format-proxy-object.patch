@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 00:07:39 +0900
+Subject: [PATCH] DXF writer: optionally keep a DXF-format proxy object's filer
+ streams as binary data
+
+78077dc3 made the DXF writer decode a DWG proxy object's DXF-filer streams to
+the object's DXF groups. The DWG writer writes a proxy's binary streams and
+has no encoder for those groups, so a DWG read, written to DXF, read back and
+saved as DWG lost the data of every such proxy (AutoCAD 2018 associative
+constraint networks). DxfWriter::keep_proxy_filer_streams(true) writes them
+as binary data again, with the record's own original data format (70 1), as
+before 78077dc3: for a DXF that is only read back and written to DWG (the
+reader takes 70 1 followed by binary data; AutoCAD itself refuses that form).
+---
+ src/io/dxf/writer/mod.rs            | 14 ++++++++++++++
+ src/io/dxf/writer/section_writer.rs | 18 +++++++++++++++---
+ 2 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/src/io/dxf/writer/mod.rs b/src/io/dxf/writer/mod.rs
+index ee9bcd2..344d053 100644
+--- a/src/io/dxf/writer/mod.rs
++++ b/src/io/dxf/writer/mod.rs
+@@ -175,6 +175,8 @@ pub struct DxfWriter<'a> {
+     pub binary: bool,
+     /// Explicit target version; `None` writes the document's own version.
+     version: Option<crate::types::DxfVersion>,
++    /// See [`DxfWriter::keep_proxy_filer_streams`].
++    keep_proxy_filer_streams: bool,
+ }
+ 
+ impl<'a> DxfWriter<'a> {
+@@ -184,6 +186,7 @@ impl<'a> DxfWriter<'a> {
+             document,
+             binary: false,
+             version: None,
++            keep_proxy_filer_streams: false,
+         }
+     }
+ 
+@@ -193,6 +196,7 @@ impl<'a> DxfWriter<'a> {
+             document,
+             binary: true,
+             version: None,
++            keep_proxy_filer_streams: false,
+         }
+     }
+ 
+@@ -208,6 +212,15 @@ impl<'a> DxfWriter<'a> {
+         self
+     }
+ 
++    /// Keep a DXF-format proxy object read from a DWG as its filer streams (binary data) instead
++    /// of decoding them to the object's DXF groups. For a DXF that is read back and written to
++    /// DWG again: the DWG writer writes a proxy's binary streams and has no encoder for decoded
++    /// groups, so without this the proxy's data is lost on that DWG save.
++    pub fn keep_proxy_filer_streams(mut self, keep: bool) -> Self {
++        self.keep_proxy_filer_streams = keep;
++        self
++    }
++
+     /// Set whether to write binary format
+     pub fn set_binary(&mut self, binary: bool) {
+         self.binary = binary;
+@@ -393,6 +406,7 @@ impl<'a> DxfWriter<'a> {
+         );
+         let handle_seed = handle_start + extra_handles + 1;
+         let mut section_writer = SectionWriter::new(writer, handle_start, handle_seed);
++        section_writer.keep_proxy_filer_streams = self.keep_proxy_filer_streams;
+         section_writer.set_version(output_version);
+         section_writer.build_valid_handles(document);
+         section_writer.gather_owned_dictionaries(document);
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index 4d2a661..1fb56b8 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -100,6 +100,12 @@ pub struct SectionWriter<'a, W: DxfStreamWriter> {
+     loft_reference_appid: Option<Handle>,
+     /// Original DWG context used for opaque proxy payloads.
+     source_dwg_context: Option<(DxfVersion, u8)>,
++    /// Write a DXF-format proxy object read from a DWG with its filer streams as binary data
++    /// instead of decoding them to DXF groups (see [`super::DxfWriter::keep_proxy_filer_streams`]).
++    pub(crate) keep_proxy_filer_streams: bool,
++    /// The original data format of the proxy object whose body is written next (see
++    /// [`Self::keep_proxy_filer_streams`]); reset by the body writer.
++    proxy_body_from_dxf: bool,
+     /// Records written per DXF name (upper case), used for the CLASSES
+     /// instance counts. `None` keeps each class's stored count.
+     class_instance_counts: Option<HashMap<String, i32>>,
+@@ -133,6 +139,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             loft_input_entities: HashMap::new(),
+             loft_reference_appid: None,
+             source_dwg_context: None,
++            keep_proxy_filer_streams: false,
++            proxy_body_from_dxf: false,
+             class_instance_counts: None,
+             owned_dictionaries: None,
+         }
+@@ -6697,6 +6705,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         references: &[crate::objects::ProxyObjectReference],
+     ) -> Result<()> {
+         let v2010 = self.dxf_version >= DxfVersion::AC1024;
++        let from_dxf = std::mem::take(&mut self.proxy_body_from_dxf);
+         self.write_proxy_header_dxf(
+             proxy_id,
+             class_id,
+@@ -6704,8 +6713,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             maintenance_version,
+             // Binary data follows, so the original data format is DWG (`70 0`)
+             // whatever the record was read from: AutoCAD discards a drawing
+-            // with `70 1` before binary data.
+-            false,
++            // with `70 1` before binary data. A DXF kept for reading back
++            // (`keep_proxy_filer_streams`) keeps the record's own format, which the
++            // reader takes with the binary data and the DWG writer writes back.
++            from_dxf,
+         )?;
+         if let Some(graphics) = graphics {
+             self.write_proxy_graphics_dxf(graphics)?;
+@@ -6756,7 +6767,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         }
+         self.writer.write_handle(330, object.owner)?;
+         self.writer.write_subclass("AcDbProxyObject")?;
+-        let decoded_dxf_data = if object.from_dxf && object.dxf_data.is_empty() {
++        let decoded_dxf_data = if object.from_dxf && object.dxf_data.is_empty() && !self.keep_proxy_filer_streams {
+             super::super::proxy_dxf_filer::decode_proxy_dxf_data(
+                 &object.payload,
+                 &object.text_payload,
+@@ -6791,6 +6802,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             }
+             return Ok(());
+         }
++        self.proxy_body_from_dxf = self.keep_proxy_filer_streams && object.from_dxf;
+         self.write_proxy_body_dxf(
+             499,
+             object.class_id,
