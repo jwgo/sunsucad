@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:34:45 +0900
+Subject: [PATCH] DWG reader: a polyline's default widths give way to its
+ vertices' own
+
+A DWG states the widths of every vertex of a heavy 2D polyline, and the polyline's default start
+and end widths beside them. In DXF a VERTEX without 40/41 takes the POLYLINE's, so a vertex
+without width came out as wide as the default. The defaults are cleared once a vertex has a width
+of its own, as the DXF reader does.
+---
+ src/io/dwg/dwg_document_builder.rs  | 13 ++++++++
+ tests/dwg_polyline_vertex_widths.rs | 50 +++++++++++++++++++++++++++++
+ 2 files changed, 63 insertions(+)
+ create mode 100644 tests/dwg_polyline_vertex_widths.rs
+
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index 8c15b13..4575c86 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -2764,6 +2764,19 @@ impl DwgDocumentBuilder {
+                             .collect();
+                         // collect() reuses the larger pending buffer
+                         e.vertices.shrink_to_fit();
++                        // A DWG states every vertex's widths, so the polyline's
++                        // defaults say nothing more. Kept beside them, they
++                        // became the width of the zero-width vertices in DXF,
++                        // where a VERTEX without 40/41 takes the POLYLINE's
++                        // (the DXF reader clears them in the same way).
++                        if e
++                            .vertices
++                            .iter()
++                            .any(|v| v.start_width != 0.0 || v.end_width != 0.0)
++                        {
++                            e.start_width = 0.0;
++                            e.end_width = 0.0;
++                        }
+                     }
+                     EntityType::Polyline3D(ref mut e) => {
+                         e.vertices = verts
+diff --git a/tests/dwg_polyline_vertex_widths.rs b/tests/dwg_polyline_vertex_widths.rs
+new file mode 100644
+index 0000000..a44bda5
+--- /dev/null
++++ b/tests/dwg_polyline_vertex_widths.rs
+@@ -0,0 +1,50 @@
++//! A heavy 2D polyline of a DWG has default widths beside the widths each vertex states. A vertex
++//! without width stays so in DXF, where a VERTEX that leaves its widths out takes the POLYLINE's.
++
++use acadrust::entities::polyline::{Polyline2D, PolylineFlags, Vertex2D, VertexFlags};
++use acadrust::types::{DxfVersion, Vector3};
++use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter, EntityType};
++use std::io::Cursor;
++
++const WIDTHS: [(f64, f64); 3] = [(0.2, 0.1), (0.0, 0.0), (0.1, 0.5)];
++
++fn widths(doc: &CadDocument) -> Vec<(f64, f64)> {
++    doc.entities()
++        .find_map(|e| match e {
++            EntityType::Polyline2D(p) => {
++                Some(p.vertices.iter().map(|v| (v.start_width, v.end_width)).collect())
++            }
++            EntityType::LwPolyline(p) => {
++                Some(p.vertices.iter().map(|v| (v.start_width, v.end_width)).collect())
++            }
++            _ => None,
++        })
++        .expect("a polyline")
++}
++
++#[test]
++fn a_zero_width_vertex_of_a_dwg_polyline_stays_zero_in_dxf() {
++    for fitted in [false, true] {
++        let mut polyline = Polyline2D::new();
++        (polyline.start_width, polyline.end_width) = (0.2, 0.1);
++        if fitted {
++            polyline.flags = polyline.flags | PolylineFlags::SPLINE_FIT;
++        }
++        for (i, (start, end)) in WIDTHS.into_iter().enumerate() {
++            let mut v = Vertex2D::new(Vector3::new(i as f64, 0.0, 0.0));
++            (v.start_width, v.end_width) = (start, end);
++            if fitted {
++                v.flags = VertexFlags::from_bits(8);
++            }
++            polyline.vertices.push(v);
++        }
++        let mut doc = CadDocument::with_version(DxfVersion::AC1032);
++        doc.add_entity(EntityType::Polyline2D(polyline)).unwrap();
++        let dwg = DwgWriter::write_to_vec(&doc).unwrap();
++        let read = DwgReader::from_stream(Cursor::new(dwg)).read().unwrap();
++        assert_eq!(widths(&read), WIDTHS, "read, fitted {fitted}");
++        let dxf = DxfWriter::new(&read).write_to_vec().unwrap();
++        let back = DxfReader::from_reader(Cursor::new(dxf)).unwrap().read().unwrap();
++        assert_eq!(widths(&back), WIDTHS, "through DXF, fitted {fitted}");
++    }
++}

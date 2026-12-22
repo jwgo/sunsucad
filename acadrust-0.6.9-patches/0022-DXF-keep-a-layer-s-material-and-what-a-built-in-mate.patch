@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:48:46 +0900
+Subject: [PATCH] DXF: keep a layer's material and what a built-in material
+ holds
+
+LAYER 347 was neither read nor written, so a layer's material was lost on the way through DXF.
+ByLayer, ByBlock and Global were written with their diffuse source and channel flags alone; what
+they hold other than the defaults (the map scale of a metric drawing's) is written too, field by
+field, as AutoCAD does.
+---
+ src/io/dxf/reader/section_reader.rs |  49 ++++++++++++
+ src/io/dxf/writer/section_writer.rs | 115 +++++++++++++++++++++++++++-
+ 2 files changed, 160 insertions(+), 4 deletions(-)
+
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index 49ca1ab..11eec05 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -8269,6 +8269,18 @@ impl<'a> SectionReader<'a> {
+     /// Read a MATERIAL object
+     fn read_material(&mut self) -> Result<Option<Material>> {
+         let mut obj = Material::new();
++        // A map without a source group has source 1 (a file; none when it has no file name):
++        // AutoCAD writes 0 and 2 out and leaves 1 out.
++        for map in [
++            &mut obj.diffuse_map,
++            &mut obj.specular_map,
++            &mut obj.reflection_map,
++            &mut obj.opacity_map,
++            &mut obj.bump_map,
++            &mut obj.refraction_map,
++        ] {
++            map.source = 1;
++        }
+         let mut diffuse_matrix = 0usize;
+         let mut specular_matrix = 0usize;
+         let mut reflection_matrix = 0usize;
+@@ -9880,6 +9892,11 @@ impl<'a> SectionReader<'a> {
+                         layer.plotstyle_handle = Handle::new(h);
+                     }
+                 }
++                347 => {
++                    if let Ok(h) = u64::from_str_radix(pair.value_string.trim(), 16) {
++                        layer.material = Handle::new(h);
++                    }
++                }
+                 1001 => {
+                     self.reader.push_back(pair);
+                     let (xdata, next_pair) = self.read_extended_data()?;
+@@ -23150,6 +23167,38 @@ mod tests {
+         }
+     }
+ 
++    /// A layer's material (347) and what a built-in material holds other than the defaults come
++    /// back from DXF, a default built-in material as it was.
++    #[test]
++    fn test_dxf_layer_material_and_builtin_material_maps() {
++        use crate::objects::Material;
++        let mut doc = CadDocument::new();
++        doc.version = DxfVersion::AC1032;
++        let mut global = Material::new();
++        global.handle = doc.allocate_handle();
++        global.name = "Global".into();
++        global.diffuse_map.projection = 1;
++        global.bump_map.transform[0] = 0.0008;
++        let mut plain = Material::new();
++        plain.handle = doc.allocate_handle();
++        plain.name = "ByBlock".into();
++        let (at, other) = (global.handle, plain.handle);
++        doc.objects.insert(at, ObjectType::Material(global.clone()));
++        doc.objects.insert(other, ObjectType::Material(plain));
++        doc.layers.get_mut("0").unwrap().material = at;
++        let doc2 = roundtrip(doc);
++        assert_eq!(doc2.layers.get("0").unwrap().material, at);
++        let Some(ObjectType::Material(back)) = doc2.objects.get(&at) else {
++            panic!("the material");
++        };
++        assert_eq!(back.diffuse_map, global.diffuse_map);
++        assert_eq!(back.bump_map, global.bump_map);
++        let Some(ObjectType::Material(back)) = doc2.objects.get(&other) else {
++            panic!("the default material");
++        };
++        assert_eq!(back.diffuse_map, Default::default());
++    }
++
+     /// Parse hand-crafted DXF where code 42 is omitted for zero-bulge vertices.
+     /// This is the exact scenario that caused the original misalignment bug.
+     #[test]
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index a7712e6..1cd5448 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -1486,6 +1486,15 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+                 self.writer.write_handle(390, plotstyle_handle)?;
+             }
+         }
++        // Material (R2007+), when it is an object of this file.
++        if self.dxf_version >= DxfVersion::AC1021
++            && matches!(
++                document.objects.get(&layer.material),
++                Some(ObjectType::Material(_))
++            )
++        {
++            self.writer.write_handle(347, layer.material)?;
++        }
+ 
+         // Plot flag (code 290 is Bool type - single byte in binary)
+         self.writer.write_bool(290, layer.is_plottable)?;
+@@ -9379,14 +9388,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         self.writer.write_string(1, &obj.name)?;
+         // Built-in materials (ByLayer / ByBlock / Global) are written in the
+         // minimal form BricsCAD itself exports; their full default field set
+-        // is rejected by BricsCAD's audit (issue #51).
++        // is rejected by BricsCAD's audit (issue #51). What such a material
++        // holds other than the defaults (AutoCAD scales the maps of a metric
++        // drawing's, for one) is written as AutoCAD writes it.
+         if matches!(
+             obj.name.to_ascii_uppercase().as_str(),
+             "BYLAYER" | "BYBLOCK" | "GLOBAL"
+         ) {
+-            self.writer.write_i16(72, obj.diffuse_map.source as i16)?;
+-            self.writer.write_i32(94, obj.channel_flags)?;
+-            return Ok(());
++            return self.write_builtin_material(obj);
+         }
+         if !obj.description.is_empty() {
+             self.writer.write_string(2, &obj.description)?;
+@@ -9419,6 +9428,104 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         Ok(())
+     }
+ 
++    /// The body of a built-in material after its name: the diffuse map source
++    /// and the channel flags always, any other field only where it is not the
++    /// default.
++    fn write_builtin_material(&mut self, obj: &Material) -> Result<()> {
++        let default = Material::new();
++        for (value, flag, factor, rgb) in [
++            (&obj.ambient_color, 70, 40, 90),
++            (&obj.diffuse_color, 71, 41, 91),
++        ] {
++            if value.flag != 0 || value.factor != 1.0 {
++                self.write_material_dxf_color(value, flag, factor, rgb)?;
++            }
++        }
++        self.write_builtin_material_map(&obj.diffuse_map, [42, 72, 3, 73, 74, 75, 43], true)?;
++        if obj.specular_color.flag != 0 || obj.specular_color.factor != 1.0 {
++            self.write_material_dxf_color(&obj.specular_color, 76, 45, 92)?;
++        }
++        if obj.specular_gloss_factor != default.specular_gloss_factor {
++            self.writer.write_double(44, obj.specular_gloss_factor)?;
++        }
++        self.write_builtin_material_map(&obj.specular_map, [46, 77, 4, 78, 79, 170, 47], false)?;
++        self.write_builtin_material_map(
++            &obj.reflection_map,
++            [48, 171, 6, 172, 173, 174, 49],
++            false,
++        )?;
++        if obj.opacity_percent != default.opacity_percent {
++            self.writer.write_double(140, obj.opacity_percent)?;
++        }
++        self.write_builtin_material_map(
++            &obj.opacity_map,
++            [141, 175, 7, 176, 177, 178, 142],
++            false,
++        )?;
++        self.write_builtin_material_map(&obj.bump_map, [143, 179, 8, 270, 271, 272, 144], false)?;
++        if obj.refraction_index != default.refraction_index {
++            self.writer.write_double(145, obj.refraction_index)?;
++        }
++        self.write_builtin_material_map(
++            &obj.refraction_map,
++            [146, 273, 9, 274, 275, 276, 147],
++            false,
++        )?;
++        if obj.translucence != default.translucence {
++            self.writer.write_double(148, obj.translucence)?;
++        }
++        if obj.self_illumination != default.self_illumination {
++            self.writer.write_double(149, obj.self_illumination)?;
++        }
++        if obj.reflectivity != default.reflectivity {
++            self.writer.write_double(468, obj.reflectivity)?;
++        }
++        if obj.illumination_model != default.illumination_model {
++            self.writer.write_i32(93, obj.illumination_model)?;
++        }
++        self.writer.write_i32(94, obj.channel_flags)
++    }
++
++    /// One map of a built-in material, its group codes in the order blend,
++    /// source, file, projection, tiling, auto-transform, matrix. A source of 1
++    /// goes without saying (the reader's default) unless `source` asks for it.
++    fn write_builtin_material_map(
++        &mut self,
++        value: &MaterialMap,
++        codes: [i32; 7],
++        source: bool,
++    ) -> Result<()> {
++        let default = MaterialMap::default();
++        let [blend, from, file, projection, tiling, auto, matrix] = codes;
++        if value.blend_factor != default.blend_factor {
++            self.writer.write_double(blend, value.blend_factor)?;
++        }
++        if !value.file_name.is_empty() {
++            self.writer.write_string(file, &value.file_name)?;
++        }
++        if source || value.source != 1 {
++            self.writer.write_i16(from, value.source as i16)?;
++        }
++        for (code, held, usual) in [
++            (projection, value.projection, default.projection),
++            (tiling, value.tiling, default.tiling),
++            (auto, value.auto_transform, default.auto_transform),
++        ] {
++            if held != usual {
++                self.writer.write_i16(code, held as i16)?;
++            }
++        }
++        if value.transform != default.transform {
++            for item in value.transform {
++                self.writer.write_double(matrix, item)?;
++            }
++        }
++        if value.source == 2 {
++            self.write_material_dxf_texture(&value.texture.clone().unwrap_or_default())?;
++        }
++        Ok(())
++    }
++
+     fn write_material_dxf_color(
+         &mut self,
+         value: &MaterialColor,

@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:22:20 +0900
+Subject: [PATCH] DXF writer: DICTIONARY 280 only when the entries are
+ hard-owned
+
+AutoCAD leaves the group out of a dictionary that does not own its entries; written as 0 it made
+every kept dictionary look changed.
+---
+ src/io/dxf/writer/section_writer.rs | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index 1cd5448..d26dc89 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -7983,8 +7983,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         };
+         self.writer.write_handle(330, dict_owner)?;
+         self.writer.write_subclass("AcDbDictionary")?;
+-        self.writer
+-            .write_byte(280, if dict.hard_owner { 1 } else { 0 })?;
++        // Written only when set, as AutoCAD writes it.
++        if dict.hard_owner {
++            self.writer.write_byte(280, 1)?;
++        }
+         self.writer.write_byte(281, dict.duplicate_cloning as u8)?;
+ 
+         for (key, handle) in &dict.entries {
