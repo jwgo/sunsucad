@@ -1,0 +1,500 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:22:20 +0900
+Subject: [PATCH] DXF: a table cell of an R2010+ DWG says what it overrides,
+ and keeps its block and margins
+
+The DXF writer took the override bits of a cell style read from an R2010+ DWG for the legacy ones of
+group 91: it wrote 91 = 0, the groups of whatever bits happened to match, and all of them for a
+style that overrides nothing. A DXF read back into a DWG then overrode every cell with defaults, a
+text height of 0 included. The cells are written in the legacy layout in every version now, with the
+bit 0x40000 for a format of their own and the scale and fit of a block content (144, 174).
+
+The margins an R2010+ DWG holds on every cell are the table's own (93, 40, 41) in DXF, and go back to
+the cells in the DWG writer. The DXF reader keeps a block cell a block when a CELL_VALUE follows it,
+as AutoCAD writes one, puts the cell's block scale and fit on its content for the DWG writer, and
+reads a multileader context without the braces around its body, as CADCraft writes it.
+---
+ src/entities/table.rs                         |  92 ++++++++++++
+ .../object_writer/entities.rs                 |   2 +-
+ src/io/dxf/reader/section_reader.rs           |   9 +-
+ src/io/dxf/writer/section_writer.rs           | 139 +++++++++++-------
+ .../dxf/writer/section_writer/table_tests.rs  |  88 +++++++++++
+ 5 files changed, 275 insertions(+), 55 deletions(-)
+
+diff --git a/src/entities/table.rs b/src/entities/table.rs
+index 3fa0479..46f1509 100644
+--- a/src/entities/table.rs
++++ b/src/entities/table.rs
+@@ -1127,7 +1127,38 @@ impl TableCell {
+             .unwrap_or("")
+     }
+ 
++    /// The cell with the fit and scale of its block (legacy cell groups 174
++    /// and 144) on its content, where the R2010+ layout has them; `None` when
++    /// they are the usual ones or there already.
++    fn with_block_scale(&self) -> Option<TableCell> {
++        use CellStylePropertyFlags as P;
++        const SCALE: i32 = P::BLOCK_SCALE.bits() as i32;
++        const FIT: i32 = P::AUTO_SCALE.bits() as i32;
++        let content = self.contents.first()?;
++        let scaled = self.block_scale > 0.0 && self.block_scale != 1.0;
++        if content.content_type != TableCellContentType::Block
++            || content.format_override_flags & (SCALE | FIT) != 0
++            || !(scaled || self.auto_fit)
++        {
++            return None;
++        }
++        let mut cell = self.clone();
++        let content = cell.contents.first_mut()?;
++        if scaled {
++            content.scale = self.block_scale;
++            content.format_override_flags |= SCALE;
++        }
++        if self.auto_fit {
++            content.format_property_flags |= FIT;
++            content.format_override_flags |= FIT;
++        }
++        Some(cell)
++    }
++
+     pub fn binary_layout(&self) -> std::borrow::Cow<'_, TableCell> {
++        if let Some(cell) = self.with_block_scale() {
++            return std::borrow::Cow::Owned(cell.binary_layout().into_owned());
++        }
+         use CellStylePropertyFlags as P;
+         const CONTENT: P = P::TEXT_HEIGHT.union(P::TEXT_STYLE).union(P::CONTENT_COLOR);
+         let legacy = self.style.as_ref().is_some_and(|s| s.legacy_override_bits);
+@@ -2248,6 +2279,67 @@ impl Table {
+         Some(cell.legacy_layout_with(&inherited))
+     }
+ 
++    /// The horizontal and vertical cell margin that every cell with content of
++    /// its own overrides alike: the table's own margins, which R2010+ DWG
++    /// files hold cell by cell.
++    pub(crate) fn common_cell_margins(&self) -> Option<(f64, f64)> {
++        const SIDES: CellStylePropertyFlags = CellStylePropertyFlags::MARGIN_LEFT
++            .union(CellStylePropertyFlags::MARGIN_TOP)
++            .union(CellStylePropertyFlags::MARGIN_RIGHT)
++            .union(CellStylePropertyFlags::MARGIN_BOTTOM);
++        let mut common = None;
++        for cell in self.rows.iter().flat_map(|row| &row.cells) {
++            if cell.merged != 0 && cell.merge_width <= 1 && cell.merge_height <= 1 {
++                continue;
++            }
++            let style = cell
++                .style
++                .as_ref()
++                .filter(|s| s.overridden().contains(SIDES) && s.margin_override_flags & 1 != 0)?;
++            let margins = (style.margin_left, style.margin_top);
++            if (style.margin_right, style.margin_bottom) != margins
++                || *common.get_or_insert(margins) != margins
++            {
++                return None;
++            }
++        }
++        common
++    }
++
++    /// The table with the margins of a legacy style override on its cells,
++    /// where the R2010+ DWG layout has them.
++    pub(crate) fn with_cell_margins(&self) -> std::borrow::Cow<'_, Table> {
++        use CellStylePropertyFlags as P;
++        let Some(legacy) = self.legacy_style_override.as_ref() else {
++            return std::borrow::Cow::Borrowed(self);
++        };
++        let (horizontal, vertical) = (legacy.horizontal_cell_margin, legacy.vertical_cell_margin);
++        if horizontal.is_none() && vertical.is_none() {
++            return std::borrow::Cow::Borrowed(self);
++        }
++        let mut table = self.clone();
++        for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
++            let style = cell.style.get_or_insert_with(CellStyle::new);
++            let mut sides = P::NONE;
++            if let Some(margin) = horizontal {
++                (style.margin_left, style.margin_right) = (margin, margin);
++                sides |= P::MARGIN_LEFT | P::MARGIN_RIGHT;
++            }
++            if let Some(margin) = vertical {
++                (style.margin_top, style.margin_bottom) = (margin, margin);
++                sides |= P::MARGIN_TOP | P::MARGIN_BOTTOM;
++            }
++            style.margin_override_flags |= 1;
++            // Legacy bits are the property flags' alone ([`TableCell::binary_layout`]).
++            if style.legacy_override_bits {
++                style.property_flags |= sides;
++            } else {
++                style.override_flags |= sides.bits() as i32;
++            }
++        }
++        std::borrow::Cow::Owned(table)
++    }
++
+     /// Returns the number of columns.
+     pub fn column_count(&self) -> usize {
+         self.columns.len()
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index 6dd1808..6a83c75 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -4043,7 +4043,7 @@ impl<'a> DwgObjectWriter<'a> {
+                 self.writer
+                     .write_bit(e.dwg_r2010_unknown_bit.unwrap_or(true));
+             }
+-            self.write_table_content(e);
++            self.write_table_content(&e.with_cell_margins());
+             self.writer.write_bit_short(e.dwg_unknown_short);
+             self.writer.write_3bit_double(e.horizontal_direction);
+             let has_break_data =
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index 11eec05..981c492 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -5422,6 +5422,11 @@ impl<'a> SectionReader<'a> {
+                 300 if is_mleader && pair.value_string.starts_with("CONTEXT_DATA") => {
+                     self.read_mleader_context(&mut mleader_context)?;
+                 }
++                // Without its braces: the scale first, to the end of the object.
++                40 if is_mleader && fields.has("AcDbAnnotScaleObjectContextData", 340) => {
++                    self.reader.push_back(pair);
++                    self.read_mleader_context(&mut mleader_context)?;
++                }
+                 _ => fields.push(&section, pair.code, pair.value_string),
+             }
+             if group == "}" {
+@@ -20851,12 +20856,12 @@ impl<'a> SectionReader<'a> {
+                 }
+                 // CELL_VALUE block start: the cell has an actual value → mark
+                 // its content as Value, unless the cell holds a field (344),
+-                // whose cached value this block is.
++                // whose cached value this block is, or a block (340).
+                 301 => {
+                     if let Some(c) = cur.as_mut() {
+                         ensure_content(c);
+                         let content = c.contents.last_mut().unwrap();
+-                        if content.field_handle.is_none() {
++                        if content.field_handle.is_none() && content.block_handle.is_none() {
+                             content.content_type = TableCellContentType::Value;
+                         }
+                         content.value = crate::entities::table::CellValue::new();
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index d26dc89..e319219 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -55,6 +55,14 @@ pub(crate) fn polyline2d_downsaves_to_lwpolyline(polyline: &Polyline2D) -> bool
+         && polyline.vertices.iter().all(|v| v.flags.bits() == 0)
+ }
+ 
++/// The bit of a table cell's group 91 that says its value's data type or
++/// format is its own (R2010+: AutoCAD sets it with the content's format
++/// override bits 1 and 2).
++const CELL_FORMAT_OVERRIDE: i32 = 0x4_0000;
++
++/// The content property (R2010+) of a block scaled to its cell.
++const AUTO_SCALE: i32 = table::CellStylePropertyFlags::AUTO_SCALE.bits() as i32;
++
+ /// Writes all DXF sections
+ pub struct SectionWriter<'a, W: DxfStreamWriter> {
+     writer: &'a mut W,
+@@ -12079,12 +12087,32 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         // Number of columns
+         self.writer.write_i32(92, table.columns.len() as i32)?;
+ 
+-        let override_flags = Self::legacy_table_override_flags(table);
++        // The margins an R2010+ DWG holds cell by cell are the table's own.
++        let margins = table
++            .legacy_style_override
++            .is_none()
++            .then(|| table.common_cell_margins())
++            .flatten()
++            .map(|(horizontal, vertical)| {
++                let mut own = table::Table::new(table.insertion_point, 0, 0);
++                own.legacy_border_colors = table.legacy_border_colors.clone();
++                own.legacy_border_line_weights = table.legacy_border_line_weights.clone();
++                own.legacy_border_visibility = table.legacy_border_visibility.clone();
++                own.legacy_style_override = Some(table::LegacyTableStyleOverride {
++                    flags: 0x08 | 0x10,
++                    horizontal_cell_margin: Some(horizontal),
++                    vertical_cell_margin: Some(vertical),
++                    ..Default::default()
++                });
++                own
++            });
++        let head = margins.as_ref().unwrap_or(table);
++        let override_flags = Self::legacy_table_override_flags(head);
+         self.writer.write_i32(93, override_flags.0)?;
+         self.writer.write_i32(94, override_flags.1)?;
+         self.writer.write_i32(95, override_flags.2)?;
+         self.writer.write_i32(96, override_flags.3)?;
+-        self.write_legacy_table_override_values_dxf(table, override_flags)?;
++        self.write_legacy_table_override_values_dxf(head, override_flags)?;
+ 
+         // Row heights
+         for row in &table.rows {
+@@ -12104,14 +12132,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+     fn write_table_cells(&mut self, table: &table::Table) -> Result<()> {
+         let merged_ranges = table.canonical_merged_ranges();
+         let index = table::MergedCellIndex::new(table, &merged_ranges);
+-        // Below R2010 a cell follows the legacy layout of the DWG cell.
+-        let legacy = self.dxf_version < DxfVersion::AC1024;
+         for (row_index, row) in table.rows.iter().enumerate() {
+             for (column_index, cell) in row.cells.iter().enumerate() {
+-                let legacy_cell = legacy
+-                    .then(|| table.legacy_layout_cell(row_index, column_index))
+-                    .flatten();
+-                let cell = legacy_cell.as_deref().unwrap_or(cell);
++                let layout_cell = self.layout_cell(table, row_index, column_index);
++                let cell = layout_cell.as_deref().unwrap_or(cell);
+                 let merged_range = index
+                     .first(row_index, column_index)
+                     .and_then(|i| merged_ranges.get(i));
+@@ -12123,6 +12147,29 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         Ok(())
+     }
+ 
++    /// The cell as group 91 (177 before R2007) and the groups it names hold it:
++    /// in the legacy layout of the DWG cell. From R2010 on only its overrides
++    /// are, the bits of a style read from an R2010+ DWG not being those of
++    /// group 91; its contents and value handle stay.
++    fn layout_cell<'t>(
++        &self,
++        table: &'t table::Table,
++        row: usize,
++        column: usize,
++    ) -> Option<std::borrow::Cow<'t, TableCell>> {
++        let layout = table.legacy_layout_cell(row, column)?;
++        if self.dxf_version < DxfVersion::AC1024 {
++            return Some(layout);
++        }
++        let mut cell = table.rows.get(row)?.cells.get(column)?.clone();
++        cell.style = layout.into_owned().style;
++        let format = cell.contents.first().map_or(0, |c| c.format_override_flags);
++        if format & 3 != 0 {
++            cell.flag |= CELL_FORMAT_OVERRIDE;
++        }
++        Some(std::borrow::Cow::Owned(cell))
++    }
++
+     /// Write table cell data
+     fn write_table_cell(
+         &mut self,
+@@ -12147,23 +12194,23 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+                 cell.merged as i16
+             },
+         )?;
+-        self.writer.write_i16(174, cell.auto_fit as i16)?;
++        // From R2010 on a block that fits its cell is its content's property.
++        let auto_fit = cell.auto_fit
++            || cell.contents.first().is_some_and(|content| {
++                self.dxf_version >= DxfVersion::AC1024
++                    && content.content_type == TableCellContentType::Block
++                    && content.format_property_flags & AUTO_SCALE != 0
++            });
++        self.writer.write_i16(174, auto_fit as i16)?;
+         let merge_width = merged_range.map_or(cell.merge_width, |range| range.col_count() as i32);
+         let merge_height = merged_range.map_or(cell.merge_height, |range| range.row_count() as i32);
+         self.writer.write_i16(175, merge_width as i16)?;
+         self.writer.write_i16(176, merge_height as i16)?;
+         // AutoCAD takes a cell override only when its legacy bit is set in the
+         // cell override flag (91, 177 before R2007). Legacy bits read from DXF
+-        // are in `cell.flag` already. Below R2010 the cell is in the legacy
+-        // layout and its style holds the legacy word.
+-        let legacy = self.dxf_version < DxfVersion::AC1024;
+-        let overrides = cell.style.as_ref().map_or(0, |s| {
+-            if legacy {
+-                s.legacy_override_flags()
+-            } else {
+-                s.property_override_bits()
+-            }
+-        });
++        // are in `cell.flag` already. The cell is in the legacy layout and its
++        // style holds the legacy word.
++        let overrides = cell.style.as_ref().map_or(0, |s| s.legacy_override_flags());
+         if self.dxf_version >= DxfVersion::AC1021 {
+             self.writer.write_i32(91, cell.flag | overrides)?;
+             self.writer.write_i32(92, cell.state.bits() as i32)?;
+@@ -12177,7 +12224,13 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         // Rotation
+         self.writer.write_double(145, cell.rotation)?;
+         if cell.cell_type == crate::entities::table::CellType::Block {
+-            self.writer.write_double(144, cell.block_scale)?;
++            // From R2010 on the scale is the block content's.
++            let scale = cell
++                .contents
++                .first()
++                .filter(|content| self.dxf_version >= DxfVersion::AC1024 && content.scale > 0.0)
++                .map_or(cell.block_scale, |content| content.scale);
++            self.writer.write_double(144, scale)?;
+         }
+ 
+         // ACAD_TABLE stores one effective content item per legacy cell.
+@@ -12227,15 +12280,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             }
+         }
+ 
+-        // Cell style: only the overridden properties when the cell says which
+-        // (always below R2010). A style with no stored override bits writes
+-        // everything (below); the property-flag bits then only add to the
+-        // cell flag above.
+-        if let Some(style) = cell
+-            .style
+-            .as_ref()
+-            .filter(|s| legacy || s.override_flags != 0)
+-        {
++        // Cell style: only the overridden properties.
++        if let Some(style) = cell.style.as_ref() {
+             let f = style.legacy_override_flags();
+             if f & 0x01 != 0 {
+                 self.writer.write_i16(170, style.alignment as i16)?;
+@@ -12249,8 +12295,18 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             if f & 0x08 != 0 {
+                 self.write_table_cell_color(64, style.content_color)?;
+             }
+-            if f & 0x10 != 0 && !style.text_style_name.is_empty() {
+-                self.writer.write_string(7, &style.text_style_name)?;
++            if f & 0x10 != 0 {
++                let name = if style.text_style_name.is_empty() {
++                    style
++                        .text_style_handle
++                        .and_then(|handle| self.text_style_names.get(&handle).cloned())
++                        .unwrap_or_default()
++                } else {
++                    style.text_style_name.clone()
++                };
++                if !name.is_empty() {
++                    self.writer.write_string(7, &name)?;
++                }
+             }
+             if f & 0x20 != 0 {
+                 self.writer.write_double(140, style.text_height)?;
+@@ -12277,27 +12333,6 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+                     self.writer.write_bool(visibility_code, border.invisible)?;
+                 }
+             }
+-        } else if let Some(ref style) = cell.style {
+-            if !style.text_style_name.is_empty() {
+-                self.writer.write_string(7, &style.text_style_name)?;
+-            }
+-            self.writer.write_double(140, style.text_height)?;
+-            self.writer.write_i16(170, style.alignment as i16)?;
+-            self.write_table_cell_color(64, style.content_color)?;
+-            self.write_table_cell_color(63, style.background_color)?;
+-            self.writer.write_bool(283, !style.fill_enabled)?;
+-
+-            for (color_code, weight_code, visibility_code, border) in [
+-                (69, 279, 289, &style.top_border),
+-                (65, 275, 285, &style.right_border),
+-                (66, 276, 286, &style.bottom_border),
+-                (68, 278, 288, &style.left_border),
+-            ] {
+-                self.write_table_cell_color(color_code, border.color)?;
+-                self.writer
+-                    .write_i16(weight_code, border.line_weight.value())?;
+-                self.writer.write_bool(visibility_code, border.invisible)?;
+-            }
+         }
+ 
+         Ok(())
+diff --git a/src/io/dxf/writer/section_writer/table_tests.rs b/src/io/dxf/writer/section_writer/table_tests.rs
+index 628dfaa..1ee79ac 100644
+--- a/src/io/dxf/writer/section_writer/table_tests.rs
++++ b/src/io/dxf/writer/section_writer/table_tests.rs
+@@ -20,6 +20,8 @@ impl<W: DxfStreamWriter> SectionWriter<'_, W> {
+                     .find(|range| range.contains(row_index, column_index));
+                 let anchor_range = merged_range
+                     .filter(|range| range.top_row == row_index && range.left_col == column_index);
++                let layout_cell = self.layout_cell(table, row_index, column_index);
++                let cell = layout_cell.as_deref().unwrap_or(cell);
+                 self.write_table_cell(cell, anchor_range, merged_range.is_some())?;
+             }
+         }
+@@ -141,3 +143,89 @@ fn table_cells_take_linear_time() {
+         "{elapsed:?} against {alone:?} without merged ranges"
+     );
+ }
++
++/// The groups of a DXF text, code and value.
++fn pairs(dxf: &[u8]) -> Vec<(String, String)> {
++    let text = String::from_utf8_lossy(dxf);
++    let lines: Vec<&str> = text.lines().map(str::trim).collect();
++    lines
++        .chunks_exact(2)
++        .map(|p| (p[0].into(), p[1].into()))
++        .collect()
++}
++
++/// A cell of an R2010+ DWG says what it overrides in bits of its own: written as the legacy bits of
++/// group 91 with the groups they name, and nothing of a style that overrides nothing.
++#[test]
++fn an_r2010_cell_names_its_overrides_in_group_91() {
++    use crate::entities::table::{
++        CellContent, CellStyle, CellStylePropertyFlags as P, TableCellContentType,
++    };
++    use crate::types::Handle;
++    let mut table = Table::new(Vector3::ZERO, 1, 3);
++    let cells = &mut table.rows[0].cells;
++    cells[0] = TableCell::text("x");
++    cells[0].contents[0].format_override_flags = (P::DATA_TYPE | P::TEXT_HEIGHT).bits() as i32;
++    cells[0].contents[0].text_height = 4.0;
++    let mut style = CellStyle::new();
++    style.override_flags = (P::ALIGNMENT | P::MARGIN_LEFT).bits() as i32;
++    style.alignment = 5;
++    cells[0].style = Some(style);
++    cells[1] = TableCell::text("y");
++    cells[1].contents[0].format_override_flags = 0;
++    cells[1].style = Some(CellStyle::new());
++    let mut block = CellContent::block(Handle::new(0x55));
++    block.scale = 0.25;
++    block.format_property_flags = P::AUTO_SCALE.bits() as i32;
++    cells[2].contents = vec![block];
++    cells[2].cell_type = crate::entities::table::CellType::Block;
++    assert_eq!(
++        cells[2].contents[0].content_type,
++        TableCellContentType::Block
++    );
++    let groups = pairs(&cells_written(&table, false));
++    let cells: Vec<&[(String, String)]> = groups.split(|(c, _)| c == "171").skip(1).collect();
++    let value = |i: usize, code: &str| {
++        cells[i]
++            .iter()
++            .find(|(c, _)| c == code)
++            .map(|(_, v)| v.as_str())
++    };
++    assert_eq!(value(0, "91"), Some("262177"));
++    assert_eq!(
++        (value(0, "140"), value(0, "170"), value(0, "279")),
++        (Some("4.0"), Some("5"), None)
++    );
++    assert_eq!(
++        (
++            value(1, "91"),
++            value(1, "140"),
++            value(1, "170"),
++            value(1, "283")
++        ),
++        (Some("0"), None, None, None)
++    );
++    assert_eq!(
++        (value(2, "144"), value(2, "174")),
++        (Some("0.25"), Some("1"))
++    );
++}
++
++/// A table's own margins (DXF 40 and 41) are on its cells in an R2010+ DWG, and the table's again when
++/// every cell has the same.
++#[test]
++fn table_margins_go_through_the_cells() {
++    use crate::entities::table::LegacyTableStyleOverride;
++    let mut table = Table::new(Vector3::ZERO, 2, 2);
++    table.legacy_style_override = Some(LegacyTableStyleOverride {
++        flags: 0x18,
++        horizontal_cell_margin: Some(0.25),
++        vertical_cell_margin: Some(0.5),
++        ..Default::default()
++    });
++    let mut stored = table.with_cell_margins().into_owned();
++    stored.legacy_style_override = None;
++    assert_eq!(stored.common_cell_margins(), Some((0.25, 0.5)));
++    stored.rows[1].cells[1].style = None;
++    assert_eq!(stored.common_cell_margins(), None);
++}
