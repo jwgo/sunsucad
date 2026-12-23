@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:19:21 +0900
+Subject: [PATCH] DXF reader: the proxy graphics, material and shadow mode of
+ every entity
+
+- The picture a program leaves in AcDbEntity (92 or 160, then 310) for others
+  that do not know the type reaches the DWG for every type, not for proxies
+  only.
+- 347 (material) and 284 (shadow mode) were skipped.
+- Explodability and uniform scaling of the model and paper space records.
+---
+ src/io/dxf/reader.rs                |  6 +++
+ src/io/dxf/reader/section_reader.rs | 19 ++++++++-
+ src/io/dxf/reader/stream_reader.rs  | 62 ++++++++++++++++++++++++++++-
+ 3 files changed, 85 insertions(+), 2 deletions(-)
+
+diff --git a/src/io/dxf/reader.rs b/src/io/dxf/reader.rs
+index 926ef11..f07d2eb 100644
+--- a/src/io/dxf/reader.rs
++++ b/src/io/dxf/reader.rs
+@@ -532,6 +532,12 @@ impl DxfReader {
+             skipped_records,
+             diagnostics,
+         );
++        // Proxy graphics of the entities of blocks and spaces, whose types' readers skip them.
++        for (handle, graphics) in self.reader.take_graphics() {
++            if let Some(entity) = document.get_entity_mut(Handle::new(handle)) {
++                entity.common_mut().graphic_data = Some(graphics);
++            }
++        }
+         result
+     }
+ 
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index 981c492..cb09458 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -72,7 +72,7 @@ fn object_data_payload_dxf(fields: &mut ClassDxfFields) -> Vec<u8> {
+     payload
+ }
+ 
+-fn append_hex_bytes(target: &mut Vec<u8>, value: &str) {
++pub(crate) fn append_hex_bytes(target: &mut Vec<u8>, value: &str) {
+     let bytes = value.trim().as_bytes();
+     let mut index = 0;
+     while index + 1 < bytes.len() {
+@@ -10257,6 +10257,8 @@ impl<'a> SectionReader<'a> {
+                             existing.insert_handles = block_record.insert_handles.clone();
+                             existing.units = block_record.units;
+                             existing.flags = block_record.flags;
++                            existing.explodable = block_record.explodable;
++                            existing.scale_uniformly = block_record.scale_uniformly;
+                         }
+                     }
+                     self.decoded_records = self.decoded_records.saturating_add(1);
+@@ -11795,6 +11797,21 @@ impl<'a> SectionReader<'a> {
+                 }
+                 Ok(true)
+             }
++            // The material (R2007+).
++            347 => {
++                if let Ok(h @ 1..) = u64::from_str_radix(pair.value_string.trim(), 16) {
++                    common.material_flags = 0b11;
++                    common.material_handle = Some(Handle::new(h));
++                }
++                Ok(true)
++            }
++            // Shadow mode (R2007+): 0 casts and receives, 1 casts, 2 receives, 3 neither.
++            284 => {
++                if let Some(v @ 0..=3) = pair.as_i16() {
++                    common.shadow_flags = v as u8;
++                }
++                Ok(true)
++            }
+             // Named plot style: the handle of its ACDBPLACEHOLDER (R2000+).
+             390 => {
+                 if let Ok(h) = u64::from_str_radix(pair.value_string.trim(), 16) {
+diff --git a/src/io/dxf/reader/stream_reader.rs b/src/io/dxf/reader/stream_reader.rs
+index bb92d86..b835df9 100644
+--- a/src/io/dxf/reader/stream_reader.rs
++++ b/src/io/dxf/reader/stream_reader.rs
+@@ -210,6 +210,12 @@ pub trait DxfStreamReader {
+         (None, Vec::new())
+     }
+ 
++    /// The proxy graphics of the entities read so far (`92` or `160` and `310` in `AcDbEntity`), by
++    /// handle: any entity may have them, whatever its type's own reader knows.
++    fn take_graphics(&mut self) -> Vec<(u64, Vec<u8>)> {
++        Vec::new()
++    }
++
+     /// Handles of the `{ACAD_REACTORS` group seen since `record_xdata(true)`.
+     fn take_recorded_reactors(&mut self) -> Vec<String> {
+         Vec::new()
+@@ -225,9 +231,51 @@ pub(crate) struct XDataRecorder {
+     recorded: Vec<DxfCodePair>,
+     in_reactors: bool,
+     reactors: Vec<String>,
++    /// The record being read: its handle, whether its `AcDbEntity` groups are, and its graphics.
++    entity: u64,
++    in_entity: bool,
++    size: usize,
++    image: Vec<u8>,
++    graphics: Vec<(u64, Vec<u8>)>,
+ }
+ 
+ impl XDataRecorder {
++    /// Follows the record `pair` belongs to; whether the pair is one of its proxy graphics.
++    fn follow_graphics(&mut self, pair: &DxfCodePair) -> bool {
++        match pair.code {
++            0 | 100 => {
++                if self.in_entity && self.size > 0 && self.entity != 0 {
++                    self.image.truncate(self.size);
++                    self.graphics
++                        .push((self.entity, std::mem::take(&mut self.image)));
++                }
++                self.size = 0;
++                self.image.clear();
++                self.in_entity = pair.code == 100 && pair.value_string == "AcDbEntity";
++                if pair.code == 0 {
++                    self.entity = 0;
++                }
++                false
++            }
++            5 if self.entity == 0 => {
++                self.entity = u64::from_str_radix(pair.value_string.trim(), 16).unwrap_or(0);
++                false
++            }
++            92 | 160 if self.in_entity => {
++                self.size = usize::try_from(pair.as_int().unwrap_or(0)).unwrap_or(0);
++                true
++            }
++            310 if self.in_entity => {
++                super::section_reader::append_hex_bytes(
++                    &mut self.image,
++                    &pair.value_string,
++                );
++                true
++            }
++            _ => false,
++        }
++    }
++
+     pub(crate) fn new(inner: Box<dyn DxfStreamReader>) -> Self {
+         Self {
+             inner,
+@@ -238,6 +286,11 @@ impl XDataRecorder {
+             recorded: Vec::new(),
+             in_reactors: false,
+             reactors: Vec::new(),
++            entity: 0,
++            in_entity: false,
++            size: 0,
++            image: Vec::new(),
++            graphics: Vec::new(),
+         }
+     }
+ }
+@@ -247,7 +300,10 @@ impl DxfStreamReader for XDataRecorder {
+         if let Some(pair) = self.pending.pop() {
+             return Ok(Some(pair));
+         }
+-        let pair = self.inner.read_pair()?;
++        let mut pair = self.inner.read_pair()?;
++        while pair.as_ref().is_some_and(|pair| self.follow_graphics(pair)) {
++            pair = self.inner.read_pair()?;
++        }
+         if self.recording {
+             if let Some(pair) = &pair {
+                 if pair.code == 1001 {
+@@ -294,6 +350,10 @@ impl DxfStreamReader for XDataRecorder {
+         self.inner.diagnostic_context()
+     }
+ 
++    fn take_graphics(&mut self) -> Vec<(u64, Vec<u8>)> {
++        std::mem::take(&mut self.graphics)
++    }
++
+     fn record_xdata(&mut self, on: bool) {
+         self.recording = on;
+         self.in_xdata = false;

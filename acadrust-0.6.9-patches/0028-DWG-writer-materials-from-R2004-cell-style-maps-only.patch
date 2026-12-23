@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:19:21 +0900
+Subject: [PATCH] DWG writer: materials from R2004, cell style maps only for
+ table styles
+
+- MATERIAL and VISUALSTYLE objects are written to R2004 files, which AutoCAD
+  writes them to as well; they were left out before R2007.
+- Cell style maps are made only when the record of what to recompose lists a
+  table style. A visual style's round-trip record that says the same as the
+  style stays as read.
+- A spline that is its control points has the knot parametrization 15
+  (custom), as in every file read so far.
+- The settings of a section object are owned by it, not pointed at.
+---
+ .../object_writer/entities.rs                 |  9 +++--
+ .../object_writer/objects.rs                  |  4 +--
+ src/io/dwg/dwg_writer.rs                      |  9 +++--
+ src/objects/stub_objects.rs                   | 34 +++++++++++++++++++
+ 4 files changed, 47 insertions(+), 9 deletions(-)
+
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index 6a83c75..bae3ecb 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -368,7 +368,7 @@ impl<'a> DwgObjectWriter<'a> {
+                     self.writer.write_3bit_double(*point);
+                 }
+                 self.writer
+-                    .write_handle(DwgReferenceType::HardPointer, data.settings_handle.value());
++                    .write_handle(DwgReferenceType::HardOwnership, data.settings_handle.value());
+             }
+             ExtendedEntityData::ArcAlignedText(data) => {
+                 // AcDbArcAlignedText stores these numbers as text (D2T),
+@@ -1671,7 +1671,12 @@ impl<'a> DwgObjectWriter<'a> {
+             }
+             self.writer.write_bit_long(scenario);
+             self.writer.write_bit_long(flags1);
+-            self.writer.write_bit_long(e.knot_parameterization); // knot parametrization
++            // Knot parametrization: 15 (custom) for a curve that is its control points, which a DXF
++            // does not say.
++            let custom =
++                scenario == 1 && e.knot_parameterization == 0 && e.fit_points.is_empty();
++            self.writer
++                .write_bit_long(if custom { 15 } else { e.knot_parameterization });
+         } else {
+             // Scenario BL
+             self.writer.write_bit_long(scenario);
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/objects.rs b/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
+index 17a9e89..8450b55 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
+@@ -1552,12 +1552,12 @@ impl<'a> DwgObjectWriter<'a> {
+             Some(obj) if self.document.is_orphan_dimension_association(obj) => false,
+             Some(obj) => match obj {
+                 ObjectType::VisualStyle(_) => {
+-                    (self.version.r2007_plus()
++                    (self.version.r2004_plus()
+                         || self.document.dwg_source_version == Some(self.dxf_version))
+                         && self.document.classes.get_by_name("VISUALSTYLE").is_some()
+                 }
+                 ObjectType::Material(_) => {
+-                    (self.version.r2007_plus()
++                    (self.version.r2004_plus()
+                         || self.document.dwg_source_version == Some(self.dxf_version))
+                         && self.document.classes.get_by_name("MATERIAL").is_some()
+                 }
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index 5af7f1d..fc58a1b 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -1059,17 +1059,16 @@ fn prepare_table_style_roundtrip(document: &mut std::borrow::Cow<'_, CadDocument
+         return;
+     }
+     // The drawing keeps its cell styles in maps when a table style has one, or the recompose
+-    // record lists a table style or a table. A record that lists only other objects (MTEXT,
+-    // section and detail view styles, constraint groups) says nothing about the table styles.
++    // record lists a table style. A record that lists only other objects (tables, MTEXT, section
++    // and detail view styles, constraint groups) says nothing about the table styles.
+     use crate::objects::ObjectType;
+     let record = document
+         .named_objects_dictionary()
+         .and_then(|dictionary| dictionary.get("ACDB_RECOMPOSE_DATA"));
+     let Some(record) = record else { return };
+-    let lists_tables = match document.objects.get(&record) {
++    let lists_styles = match document.objects.get(&record) {
+         Some(ObjectType::XRecord(x)) => x.entries.iter().filter(|e| e.code == 330).filter_map(|e| e.value.as_handle()).any(|h| {
+             matches!(document.objects.get(&h), Some(ObjectType::TableStyle(_)))
+-                || document.get_entity(h).is_some_and(|e| matches!(e, crate::entities::EntityType::Table(_)))
+         }),
+         _ => false,
+     };
+@@ -1083,7 +1082,7 @@ fn prepare_table_style_roundtrip(document: &mut std::borrow::Cow<'_, CadDocument
+                 })
+                 .is_some()
+     });
+-    if !lists_tables && !mapped {
++    if !lists_styles && !mapped {
+         return;
+     }
+     crate::objects::prepare_table_style_cell_maps(document);
+diff --git a/src/objects/stub_objects.rs b/src/objects/stub_objects.rs
+index 1be560f..ad59880 100644
+--- a/src/objects/stub_objects.rs
++++ b/src/objects/stub_objects.rs
+@@ -522,6 +522,10 @@ pub(crate) fn store_visual_style_roundtrip(document: &mut crate::document::CadDo
+         let Some(ObjectType::XRecord(record)) = document.objects.get_mut(&record) else {
+             continue;
+         };
++        // One that says the same already stays as it was read, in its own order.
++        if says_the_same(&record.entries, &group) {
++            continue;
++        }
+         // Replace an earlier copy of these groups, keep anything else.
+         let mut kept = Vec::with_capacity(record.entries.len());
+         let mut entries = std::mem::take(&mut record.entries).into_iter();
+@@ -542,6 +546,36 @@ pub(crate) fn store_visual_style_roundtrip(document: &mut crate::document::CadDo
+     }
+ }
+ 
++/// Whether the `RTVS` groups of a record hold every value of `group` (a name and its value in turn) and
++/// none that differs. The flags of the ids past the 58 properties belong to no property.
++fn says_the_same(
++    entries: &[crate::objects::XRecordEntry],
++    group: &[crate::objects::XRecordEntry],
++) -> bool {
++    let named = |entries: &[crate::objects::XRecordEntry]| {
++        let mut out = std::collections::HashMap::new();
++        for pair in entries.windows(2) {
++            if let Some(name) = pair[0].value.as_string().filter(|_| pair[0].code == 102) {
++                if name.starts_with("RTVS") {
++                    out.insert(name.to_string(), pair[1].value.clone());
++                }
++            }
++        }
++        out
++    };
++    let (have, want) = (named(entries), named(group));
++    let past = |name: &str| {
++        name.strip_prefix("RTVSPropertyOp")
++            .and_then(|n| n.parse::<usize>().ok())
++            .is_some_and(|n| n >= 58)
++    };
++    !have.is_empty()
++        && want
++            .iter()
++            .filter(|(name, _)| !past(name))
++            .all(|(name, value)| have.get(name) == Some(value))
++}
++
+ pub(crate) fn restore_visual_style_roundtrip(document: &mut crate::document::CadDocument) {
+     use crate::objects::ObjectType;
+     let records: Vec<_> = document

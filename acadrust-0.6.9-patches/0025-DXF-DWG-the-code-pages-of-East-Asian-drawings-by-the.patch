@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:19:12 +0900
+Subject: [PATCH] DXF/DWG: the code pages of East Asian drawings by the DWG
+ format's numbers
+
+ANSI_932, 936, 949 and 950 were written as 22, 31, 25 and 24, the numbers of
+other pages, so another program showed Japanese, Chinese and Korean names of
+an R2004 or older DWG as noise. They are 38 to 41.
+---
+ src/io/dxf/code_page.rs | 22 +++++++++++++++-------
+ 1 file changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/src/io/dxf/code_page.rs b/src/io/dxf/code_page.rs
+index 1347981..5b41f7a 100644
+--- a/src/io/dxf/code_page.rs
++++ b/src/io/dxf/code_page.rs
+@@ -309,14 +309,18 @@ pub fn dwg_code_page_name(index: u16) -> &'static str {
+         21 => "DOS869",
+         22 | 38 => "ANSI_932",
+         23 => "MAC-ROMAN",
+-        24 | 41 => "BIG5",
+-        25 | 40 => "KOREAN",
++        24 => "BIG5",
++        25 => "KOREAN",
++        // Windows' own code pages, which AutoCAD for Windows writes.
++        39 => "ANSI_936",
++        40 => "ANSI_949",
++        41 => "ANSI_950",
+         26 | 42 => "JOHAB",
+         27 => "DOS866",
+         28 => "ANSI_1250",
+         29 => "ANSI_1251",
+         30 => "ANSI_1252",
+-        31 | 39 => "GB2312",
++        31 => "GB2312",
+         32 => "ANSI_1253",
+         33 => "ANSI_1254",
+         34 => "ANSI_1255",
+@@ -362,16 +366,20 @@ pub fn dwg_code_page_index(code_page: &str) -> u16 {
+         "dos864" => 19,
+         "dos865" => 20,
+         "dos869" => 21,
+-        "ansi_932" | "dos932" => 22,
++        "ansi_932" => 38,
++        "dos932" => 22,
+         "mac-roman" => 23,
+-        "big5" | "ansi_950" | "dos950" => 24,
+-        "korean" | "ansi_949" => 25,
++        "big5" | "dos950" => 24,
++        "ansi_950" => 41,
++        "korean" => 25,
++        "ansi_949" => 40,
+         "johab" => 26,
+         "dos866" => 27,
+         "ansi_1250" | "ansi1250" => 28,
+         "ansi_1251" | "ansi1251" => 29,
+         "ansi_1252" | "ansi1252" => 30,
+-        "gb2312" | "ansi_936" => 31,
++        "gb2312" => 31,
++        "ansi_936" => 39,
+         "ansi_1253" | "ansi1253" => 32,
+         "ansi_1254" | "ansi1254" => 33,
+         "ansi_1255" | "ansi1255" => 34,

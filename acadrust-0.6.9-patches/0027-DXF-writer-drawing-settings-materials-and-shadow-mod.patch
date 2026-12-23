@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:19:21 +0900
+Subject: [PATCH] DXF writer: drawing settings, materials and shadow modes,
+ style dictionaries
+
+- Some sixty header variables the DWG has were left out of its DXF: DIMASO,
+  CMLJUST, CMLSCALE, CHAMFERC, PUCSORG, DIMASSOC, SORTENTS, LATITUDE and so
+  on, each now from the release AutoCAD writes it.
+- An entity's material (347) and shadow mode (284).
+- The extension dictionary of a multileader style.
+- The line breaks of a TOLERANCE are ^J, as AutoCAD writes them, not \P,
+  which came back into the DWG as text.
+- The times of a DWG header are rounded to the millisecond, not cut.
+---
+ .../dwg/dwg_stream_writers/header_writer.rs   |   4 +-
+ src/io/dxf/writer/section_writer.rs           | 197 +++++++++++++++++-
+ 2 files changed, 196 insertions(+), 5 deletions(-)
+
+diff --git a/src/io/dwg/dwg_stream_writers/header_writer.rs b/src/io/dwg/dwg_stream_writers/header_writer.rs
+index f797f70..495d120 100644
+--- a/src/io/dwg/dwg_stream_writers/header_writer.rs
++++ b/src/io/dwg/dwg_stream_writers/header_writer.rs
+@@ -317,14 +317,14 @@ fn r2013_plus(v: DxfVersion) -> bool {
+ fn julian_to_day_ms(julian: f64) -> (i32, i32) {
+     let day = julian as i32;
+     let fraction = julian - day as f64;
+-    let ms = (fraction * 86_400_000.0) as i32;
++    let ms = (fraction * 86_400_000.0).round() as i32;
+     (day, ms)
+ }
+ 
+ fn timespan_to_day_ms(days_fraction: f64) -> (i32, i32) {
+     let days = days_fraction as i32;
+     let fraction = days_fraction - days as f64;
+-    let ms = (fraction * 86_400_000.0) as i32;
++    let ms = (fraction * 86_400_000.0).round() as i32;
+     (days, ms)
+ }
+ 
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index e319219..b4de8ec 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -93,6 +93,8 @@ pub struct SectionWriter<'a, W: DxfStreamWriter> {
+     root_dict_handle: Handle,
+     /// Normal plot-style placeholder used by layer records.
+     normal_plotstyle_handle: Handle,
++    /// The material `ByBlock`, which an entity names when it takes its block's.
++    byblock_material_handle: Handle,
+     /// Text-style names needed by legacy TABLE records, which store names
+     /// while the DWG model stores handles.
+     text_style_names: HashMap<Handle, String>,
+@@ -141,6 +143,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             model_space_handle: Handle::NULL,
+             root_dict_handle: Handle::NULL,
+             normal_plotstyle_handle: Handle::NULL,
++            byblock_material_handle: Handle::NULL,
+             text_style_names: HashMap::new(),
+             block_record_names: HashMap::new(),
+             kept_reactors: HashMap::new(),
+@@ -360,6 +363,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         set.insert(document.ucss.handle());
+         set.insert(document.block_records.handle());
+         self.root_dict_handle = Self::find_root_dict_handle(&document.objects);
++        self.byblock_material_handle = document
++            .objects
++            .values()
++            .find_map(|object| match object {
++                ObjectType::Material(m) if m.name.eq_ignore_ascii_case("ByBlock") => Some(m.handle),
++                _ => None,
++            })
++            .unwrap_or(Handle::NULL);
+         self.normal_plotstyle_handle = document
+             .objects
+             .values()
+@@ -939,6 +950,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             w.write_i16(70, if hdr.retain_xref_visibility { 1 } else { 0 })
+         })?;
+ 
++        self.write_header_drawing_settings(hdr)?;
++
+         // === Plot style mode ===
+         // $PSTYLEMODE is a boolean (code 290) telling the reader whether
+         // plot-style references resolve against a named (1) or
+@@ -1050,6 +1063,152 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+     }
+ 
+     /// Write a header variable
++    /// The drawing's settings nothing draws with, each from the release it came with, as AutoCAD writes
++    /// them. (`$ISOLINES`, `$TEXTQLTY` and `$FACETRES` it keeps in a DWG only: the DXF reader takes them by
++    /// these names, so that a drawing keeps them on its way through DXF.)
++    fn write_header_drawing_settings(
++        &mut self,
++        hdr: &crate::document::HeaderVariables,
++    ) -> Result<()> {
++        let version = self.dxf_version;
++        let bit = i16::from;
++        let ints: &[(&str, i32, i16, DxfVersion)] = &[
++            (
++                "$DIMASO",
++                70,
++                bit(hdr.associate_dimensions),
++                DxfVersion::AC1012,
++            ),
++            (
++                "$DIMSHO",
++                70,
++                bit(hdr.update_dimensions_while_dragging),
++                DxfVersion::AC1012,
++            ),
++            ("$LIMCHECK", 70, bit(hdr.limit_check), DxfVersion::AC1012),
++            ("$USRTIMER", 70, bit(hdr.user_timer), DxfVersion::AC1012),
++            ("$SHADEDGE", 70, hdr.shade_edge, DxfVersion::AC1012),
++            ("$SHADEDIF", 70, hdr.shade_diffuse, DxfVersion::AC1012),
++            ("$TREEDEPTH", 70, hdr.tree_depth, DxfVersion::AC1012),
++            (
++                "$CMLJUST",
++                70,
++                hdr.multiline_justification,
++                DxfVersion::AC1012,
++            ),
++            ("$PROXYGRAPHICS", 70, hdr.proxy_graphics, DxfVersion::AC1015),
++            ("$UCSORTHOVIEW", 70, hdr.ucs_ortho_view, DxfVersion::AC1015),
++            (
++                "$PUCSORTHOVIEW",
++                70,
++                hdr.paper_ucs_ortho_view,
++                DxfVersion::AC1015,
++            ),
++            ("$ENDCAPS", 280, hdr.end_caps, DxfVersion::AC1015),
++            ("$JOINSTYLE", 280, hdr.join_style, DxfVersion::AC1015),
++            (
++                "$CEPSNTYPE",
++                380,
++                hdr.current_plotstyle_type,
++                DxfVersion::AC1015,
++            ),
++            ("$SORTENTS", 280, hdr.sort_entities, DxfVersion::AC1018),
++            ("$INDEXCTL", 280, hdr.index_control, DxfVersion::AC1018),
++            ("$HIDETEXT", 280, hdr.hide_text, DxfVersion::AC1018),
++            ("$HALOGAP", 280, hdr.halo_gap, DxfVersion::AC1018),
++            ("$OBSCOLOR", 70, hdr.obscured_color, DxfVersion::AC1018),
++            (
++                "$INTERSECTIONCOLOR",
++                70,
++                hdr.intersection_color,
++                DxfVersion::AC1018,
++            ),
++            ("$OBSLTYPE", 280, hdr.obscured_linetype, DxfVersion::AC1018),
++            (
++                "$INTERSECTIONDISPLAY",
++                280,
++                hdr.intersection_display,
++                DxfVersion::AC1018,
++            ),
++            (
++                "$DIMASSOC",
++                280,
++                hdr.dimension_associativity,
++                DxfVersion::AC1018,
++            ),
++            ("$LOFTNORMALS", 280, hdr.loft_normals, DxfVersion::AC1021),
++            ("$LOFTPARAM", 70, hdr.loft_param, DxfVersion::AC1021),
++            ("$CSHADOW", 280, hdr.cast_shadow, DxfVersion::AC1021),
++            ("$ISOLINES", 70, hdr.isolines, DxfVersion::AC1015),
++            ("$TEXTQLTY", 70, hdr.text_quality, DxfVersion::AC1015),
++        ];
++        for (name, code, value, since) in ints {
++            if version >= *since {
++                self.write_header_variable(name, |w| w.write_i16(*code, *value))?;
++            }
++        }
++        let reals: &[(&str, f64, DxfVersion)] = &[
++            ("$TDUSRTIMER", hdr.user_elapsed_time, DxfVersion::AC1012),
++            ("$CHAMFERC", hdr.chamfer_length, DxfVersion::AC1012),
++            ("$CHAMFERD", hdr.chamfer_angle, DxfVersion::AC1012),
++            ("$CMLSCALE", hdr.multiline_scale, DxfVersion::AC1012),
++            ("$PSVPSCALE", hdr.viewport_scale_factor, DxfVersion::AC1015),
++            ("$LENSLENGTH", hdr.lens_length, DxfVersion::AC1021),
++            ("$CAMERAHEIGHT", hdr.camera_height, DxfVersion::AC1021),
++            ("$STEPSPERSEC", hdr.steps_per_second, DxfVersion::AC1021),
++            ("$STEPSIZE", hdr.step_size, DxfVersion::AC1021),
++            ("$LOFTANG1", hdr.loft_angle1, DxfVersion::AC1021),
++            ("$LOFTANG2", hdr.loft_angle2, DxfVersion::AC1021),
++            ("$LOFTMAG1", hdr.loft_magnitude1, DxfVersion::AC1021),
++            ("$LOFTMAG2", hdr.loft_magnitude2, DxfVersion::AC1021),
++            ("$LATITUDE", hdr.latitude, DxfVersion::AC1021),
++            ("$LONGITUDE", hdr.longitude, DxfVersion::AC1021),
++            ("$NORTHDIRECTION", hdr.north_direction, DxfVersion::AC1021),
++            (
++                "$SHADOWPLANELOCATION",
++                hdr.shadow_plane_location,
++                DxfVersion::AC1021,
++            ),
++            ("$FACETRES", hdr.facet_resolution, DxfVersion::AC1015),
++        ];
++        for (name, value, since) in reals {
++            if version >= *since {
++                self.write_header_variable(name, |w| w.write_double(40, *value))?;
++            }
++        }
++        if version >= DxfVersion::AC1015 {
++            for (name, value) in [
++                ("$EXTNAMES", hdr.extended_names),
++                ("$OLESTARTUP", hdr.ole_startup),
++                ("$XEDIT", hdr.xedit),
++            ] {
++                self.write_header_variable(name, |w| w.write_bool(290, value))?;
++            }
++            self.write_header_variable("$STYLESHEET", |w| w.write_string(1, &hdr.stylesheet))?;
++            for (name, v) in [
++                ("$PUCSORG", hdr.paper_space_ucs_origin),
++                ("$PUCSXDIR", hdr.paper_space_ucs_x_axis),
++                ("$PUCSYDIR", hdr.paper_space_ucs_y_axis),
++            ] {
++                self.write_header_variable(name, |w| {
++                    w.write_double(10, v.x)?;
++                    w.write_double(20, v.y)?;
++                    w.write_double(30, v.z)
++                })?;
++            }
++        }
++        if version >= DxfVersion::AC1018 {
++            self.write_header_variable("$PROJECTNAME", |w| w.write_string(1, &hdr.project_name))?;
++        }
++        if version >= DxfVersion::AC1021 {
++            self.write_header_variable("$CAMERADISPLAY", |w| {
++                w.write_bool(290, hdr.camera_display)
++            })?;
++            self.write_header_variable("$TIMEZONE", |w| w.write_i32(70, hdr.timezone))?;
++        }
++        Ok(())
++    }
++
+     fn write_header_variable<F>(&mut self, name: &str, write_value: F) -> Result<()>
+     where
+         F: FnOnce(&mut W) -> Result<()>,
+@@ -4127,6 +4286,23 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+                 .write_i32(440, common.transparency.to_dxf_value())?;
+         }
+ 
++        // The material and how the object casts and receives shadows (R2007+).
++        if self.dxf_version >= DxfVersion::AC1021 {
++            let material = match common.material_flags {
++                0b01 => Some(self.byblock_material_handle),
++                0b11 => common.material_handle,
++                _ => None,
++            };
++            if let Some(handle) = material.filter(|h| {
++                !h.is_null() && (self.valid_handles.is_empty() || self.valid_handles.contains(h))
++            }) {
++                self.writer.write_handle(347, handle)?;
++            }
++            if common.shadow_flags != 0 {
++                self.writer.write_i16(284, i16::from(common.shadow_flags))?;
++            }
++        }
++
+         if self.dxf_version >= DxfVersion::AC1024 {
+             for handle in [
+                 common.full_visual_style_handle,
+@@ -6364,7 +6540,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+                 }
+                 ObjectType::UnderlayDefinition(def) => self.write_underlay_definition(def)?,
+                 ObjectType::PlotSettings(plotsettings) => self.write_plot_settings(plotsettings)?,
+-                ObjectType::MultiLeaderStyle(style) => self.write_multileader_style(style)?,
++                ObjectType::MultiLeaderStyle(style) => {
++                    self.write_multileader_style(style, document)?
++                }
+                 ObjectType::TableStyle(style) => self.write_table_style(style, document)?,
+                 ObjectType::TableContent(table) => self.write_table_content_object_dxf(table, false)?,
+                 ObjectType::TableTemplate(table) => self.write_table_content_object_dxf(table, true)?,
+@@ -8536,9 +8714,22 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+     }
+ 
+     /// Write MultiLeaderStyle object
+-    fn write_multileader_style(&mut self, style: &MultiLeaderStyle) -> Result<()> {
++    fn write_multileader_style(
++        &mut self,
++        style: &MultiLeaderStyle,
++        document: &CadDocument,
++    ) -> Result<()> {
+         self.writer.write_string(0, "MLEADERSTYLE")?;
+         self.writer.write_handle(5, style.handle)?;
++        // What its version could not hold of the style is in a dictionary of its own.
++        if let Some(xdictionary) = document
++            .extension_dictionary_handle(style.handle)
++            .filter(|h| self.valid_handles.is_empty() || self.valid_handles.contains(h))
++        {
++            self.writer.write_string(102, "{ACAD_XDICTIONARY")?;
++            self.writer.write_handle(360, xdictionary)?;
++            self.writer.write_string(102, "}")?;
++        }
+         self.writer.write_handle(330, style.owner_handle)?;
+         self.writer.write_subclass("AcDbMLeaderStyle")?;
+ 
+@@ -12374,7 +12565,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         self.writer.write_double(31, tolerance.direction.z)?;
+ 
+         // Tolerance text
+-        self.writer.write_string(1, &tolerance.text)?;
++        self.writer.write_xrecord_string(1, &tolerance.text)?;
+ 
+         Ok(())
+     }
