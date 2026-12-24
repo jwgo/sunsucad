@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:05:42 +0900
+Subject: [PATCH] Multiline attributes, table cells and viewports through a DWG
+
+- A DWG before R2018 gets a multiline attribute as one attribute per line with
+  its ACAD_MLATT record, as a DXF does; it had one line with the breaks as text
+  and no record. A definition of one line keeps its tag.
+- The style of a table cell read from a DXF is that of its TABLECONTENT where
+  the ACAD_TABLE record says the same as far as the older layout goes: the
+  spacing between contents, borders without an override and an unset fill were
+  lost. Cells left without the table's margins stay without them.
+- How a viewport shows its grid (status bits 18 to 21) goes to R2000 and R2004
+  files too, DWG and DXF, as AutoCAD writes it.
+- The sheet's own viewport of an R2000 layout is the first one, not the last
+  active one.
+- XRECORDs that nothing can reach, their dictionary being gone from the file,
+  are left out when it is read.
+- The word break of a multileader's text is in the DXF of an older DWG when it
+  is off. DIMJOGANG's lower limit is 5 degrees, not 0.0873.
+---
+ src/entities/table.rs                         | 15 +++++
+ src/io/dwg/dwg_document_builder.rs            | 57 +++++++++++++++++++
+ .../object_writer/entities.rs                 |  8 +--
+ .../dwg_stream_writers/object_writer/mod.rs   |  5 +-
+ src/io/dwg/dwg_writer.rs                      |  9 +++
+ src/io/dxf/multiline_attributes.rs            |  9 ++-
+ src/io/dxf/writer/section_writer.rs           | 14 ++---
+ src/objects/table_entity_roundtrip.rs         | 49 ++++++++++++++--
+ tests/viewport_grid_flags.rs                  | 20 +++++++
+ 9 files changed, 167 insertions(+), 19 deletions(-)
+
+diff --git a/src/entities/table.rs b/src/entities/table.rs
+index 46f1509..85b32da 100644
+--- a/src/entities/table.rs
++++ b/src/entities/table.rs
+@@ -2317,6 +2317,21 @@ impl Table {
+         if horizontal.is_none() && vertical.is_none() {
+             return std::borrow::Cow::Borrowed(self);
+         }
++        // Cells that have these margins already hold them where the file had
++        // them: the ones without (covered by a merge, or left to the style)
++        // stay without.
++        let held = |style: &CellStyle| {
++            style.margin_override_flags & 1 != 0
++                && style.overridden().intersects(
++                    P::MARGIN_LEFT | P::MARGIN_TOP | P::MARGIN_RIGHT | P::MARGIN_BOTTOM,
++                )
++                && horizontal.is_none_or(|m| style.margin_left == m && style.margin_right == m)
++                && vertical.is_none_or(|m| style.margin_top == m && style.margin_bottom == m)
++        };
++        let cells = self.rows.iter().flat_map(|row| &row.cells);
++        if cells.filter_map(|cell| cell.style.as_ref()).any(held) {
++            return std::borrow::Cow::Borrowed(self);
++        }
+         let mut table = self.clone();
+         for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
+             let style = cell.style.get_or_insert_with(CellStyle::new);
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index 4575c86..a812167 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -956,7 +956,14 @@ impl DwgDocumentBuilder {
+                 }
+                 _ => None,
+             });
++            // R2000 layouts list no viewports. Their last active one may be any of them;
++            // the sheet's own is the first of the block, the one AutoCAD's
++            // viewport header table calls "1".
+             let overall = layout
++                .filter(|layout| {
++                    !layout.viewports.is_empty()
++                        || document.version >= crate::types::DxfVersion::AC1018
++                })
+                 .and_then(|layout| {
+                     layout
+                         .viewports
+@@ -4079,6 +4086,7 @@ impl DwgDocumentBuilder {
+             crate::io::dxf::multiline_attributes::merge(document);
+         }
+         document.ensure_model_layout();
++        self.drop_unreachable_records(document);
+ 
+         document.original_objects = document
+             .objects
+@@ -4117,6 +4125,55 @@ impl DwgDocumentBuilder {
+         }
+     }
+ 
++    /// AutoCAD leaves XRECORDs behind whose dictionary is gone: the owner they
++    /// name is not in the file's handle map, no dictionary lists them and no
++    /// record points at them, so nothing can ever find them. They are left out,
++    /// as an AUDIT leaves them out; in a DXF they would hang from a handle that
++    /// is not there.
++    fn drop_unreachable_records(&self, document: &mut CadDocument) {
++        use crate::objects::{ObjectType, XRecordValue};
++        let suspects: Vec<(Handle, Handle)> = document
++            .objects
++            .iter()
++            .filter_map(|(handle, object)| match object {
++                ObjectType::XRecord(record)
++                    if !record.owner.is_null()
++                        && !document.objects.contains_key(&record.owner)
++                        && document.get_entity(record.owner).is_none() =>
++                {
++                    Some((*handle, record.owner))
++                }
++                _ => None,
++            })
++            .collect();
++        if suspects.is_empty() {
++            return;
++        }
++        let in_file: HashSet<u64> = self.obj_reader.handles().into_iter().collect();
++        let mut gone: HashSet<Handle> = suspects
++            .into_iter()
++            .filter(|(_, owner)| !in_file.contains(&owner.value()))
++            .map(|(handle, _)| handle)
++            .collect();
++        for object in document.objects.values() {
++            match object {
++                ObjectType::Dictionary(d) => d.entries.iter().for_each(|(_, h)| {
++                    gone.remove(h);
++                }),
++                ObjectType::DictionaryWithDefault(d) => d.entries.iter().for_each(|(_, h)| {
++                    gone.remove(h);
++                }),
++                ObjectType::XRecord(x) => x.entries.iter().for_each(|e| {
++                    if let XRecordValue::Handle(h) = &e.value {
++                        gone.remove(h);
++                    }
++                }),
++                _ => {}
++            }
++        }
++        document.objects.retain(|handle, _| !gone.contains(handle));
++    }
++
+     /// Populate the header's current annotation scale (CANNOSCALE) from the
+     /// AcDbVariableDictionary — the DWG header stream omits it. Sets the scale
+     /// name and, from the referenced AcDbScale, the numeric value
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index adbd3ca..f4f0824 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -2345,11 +2345,9 @@ impl<'a> DwgObjectWriter<'a> {
+         // Frozen layer count BL
+         self.writer.write_bit_long(e.frozen_layers.len() as i32);
+         // Status flags BL 90
+-        let grid_bits = if self.version.r2007_plus() {
+-            i32::from(e.grid_flags.to_bits()) << 18
+-        } else {
+-            0
+-        };
++        // The grid's behaviour is in bits 18..21 of every version AutoCAD
++        // writes, though only R2007 introduced it.
++        let grid_bits = i32::from(e.grid_flags.to_bits()) << 18;
+         // DWG has no group 68: an off viewport must carry 0x20000, the bit
+         // AutoCAD (and the reader) take as "off". A viewport that is only
+         // missing 0x8000 ("currently always enabled") reads back as on.
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/mod.rs b/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
+index 53f36ad..f38e7a0 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
+@@ -1795,7 +1795,10 @@ impl<'a> DwgObjectWriter<'a> {
+             self.writer.write_bit_double(ds.dimfxl);
+             // DIMJOGANG BD 50 — clamp to valid range [5°..90°]
+             self.writer
+-                .write_bit_double(ds.dimjogang.clamp(0.0873, std::f64::consts::FRAC_PI_2));
++                .write_bit_double(
++                    ds.dimjogang
++                        .clamp(5f64.to_radians(), std::f64::consts::FRAC_PI_2),
++                );
+             // DIMTFILL BS 69
+             self.writer.write_bit_short(ds.dimtfill);
+             // DIMTFILLCLR CMC 70
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index 9239249..8f49c4e 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -98,6 +98,8 @@ impl DwgWriter {
+         let mut owned;
+         let document: &CadDocument = if document.has_null_table_entries()
+             || document.version < DxfVersion::AC1027
++            || ((DxfVersion::AC1015..DxfVersion::AC1032).contains(&document.version)
++                && crate::io::dxf::multiline_attributes::has_multiline_attributes(document))
+             || has_missing_classes(document)
+         {
+             owned = document.clone();
+@@ -118,6 +120,13 @@ impl DwgWriter {
+             // class whatever the version; the verbatim table only gains
+             // entries at its end, so the numbers it carries stay valid.
+             add_missing_classes(&mut owned);
++            // One attribute per line and an ACAD_MLATT record, as AutoCAD writes
++            // them before R2018: a multiline attribute lost its lines here.
++            if (DxfVersion::AC1015..DxfVersion::AC1032).contains(&owned.version)
++                && crate::io::dxf::multiline_attributes::has_multiline_attributes(&owned)
++            {
++                crate::io::dxf::multiline_attributes::split(&mut owned);
++            }
+             if owned.version < DxfVersion::AC1027 {
+                 prepare_legacy_document(&mut owned);
+                 crate::objects::store_table_style_roundtrip(&mut owned);
+diff --git a/src/io/dxf/multiline_attributes.rs b/src/io/dxf/multiline_attributes.rs
+index babf61d..c0f0e12 100644
+--- a/src/io/dxf/multiline_attributes.rs
++++ b/src/io/dxf/multiline_attributes.rs
+@@ -1,4 +1,4 @@
+-//! Multiline attributes in DXF before R2018.
++//! Multiline attributes in files before R2018.
+ //!
+ //! Those versions have no embedded MTEXT on ATTRIB/ATTDEF. AutoCAD writes a
+ //! multiline attribute as one single-line attribute per line, tagged
+@@ -237,7 +237,12 @@ fn split_attdef(doc: &mut CadDocument, a: &AttributeDefinition) -> Vec<Attribute
+             line.insertion_point = a.insertion_point + offset;
+             line.alignment_point = a.alignment_point + offset;
+         }
+-        line.tag = line_tag(&l.tag, i);
++        // A definition of one line keeps its tag; an ATTRIB of one line is `_001`.
++        line.tag = if l.texts.len() == 1 {
++            l.tag.clone()
++        } else {
++            line_tag(&l.tag, i)
++        };
+         line.default_value = text.clone();
+         line.is_multiline = false;
+         line.mtext_flag = MTextFlag::SingleLine;
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index b4de8ec..51e0fcb 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -5866,11 +5866,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         self.writer.write_i16(69, id)?;
+ 
+         // Status
+-        let grid_bits = if self.dxf_version >= DxfVersion::AC1021 {
+-            i32::from(viewport.grid_flags.to_bits()) << 18
+-        } else {
+-            0
+-        };
++        let grid_bits = i32::from(viewport.grid_flags.to_bits()) << 18;
+ 
+         // View center
+         self.writer.write_double(12, viewport.view_center.x)?;
+@@ -10655,7 +10651,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             for size in &ctx.column_sizes {
+                 self.writer.write_double(144, *size)?;
+             }
+-            if self.dxf_version >= DxfVersion::AC1027 {
++            // The group came with R2013; a DWG has the bit in every version, and words break
++            // where neither says so.
++            if self.dxf_version >= DxfVersion::AC1027 || !ctx.word_break {
+                 self.writer.write_bool(295, ctx.word_break)?;
+             }
+         }
+@@ -10797,7 +10795,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             for size in &ctx.column_sizes {
+                 self.writer.write_double(144, *size)?;
+             }
+-            if self.dxf_version >= DxfVersion::AC1027 {
++            // The group came with R2013; a DWG has the bit in every version, and words break
++            // where neither says so.
++            if self.dxf_version >= DxfVersion::AC1027 || !ctx.word_break {
+                 self.writer.write_bool(295, ctx.word_break)?;
+             }
+         }
+diff --git a/src/objects/table_entity_roundtrip.rs b/src/objects/table_entity_roundtrip.rs
+index 509292e..ca33457 100644
+--- a/src/objects/table_entity_roundtrip.rs
++++ b/src/objects/table_entity_roundtrip.rs
+@@ -6,7 +6,9 @@
+ //! data type. DWG files keep that content inside the table record.
+ 
+ use crate::document::CadDocument;
+-use crate::entities::table::{CellStylePropertyFlags as P, CellType, Table, TableCellContentType};
++use crate::entities::table::{
++    CellBorder, CellStyle, CellStylePropertyFlags as P, CellType, Table, TableCellContentType,
++};
+ use crate::entities::EntityType;
+ use crate::io::read::{push_read_diagnostic, ReadDiagnostic, ReadStage};
+ use crate::objects::{
+@@ -314,6 +316,34 @@ fn merge_geometry(table: &mut Table, geometry: &TableGeometry) {
+     }
+ }
+ 
++/// Whether two cell styles override the same in the older layout, with the same values.
++fn older_layout_agrees(a: &CellStyle, b: &CellStyle) -> bool {
++    let flags = a.legacy_override_flags();
++    if flags != b.legacy_override_flags() {
++        return false;
++    }
++    let sets = |bit: i32| flags & bit != 0;
++    let text_style = |s: &CellStyle| s.text_style_handle.filter(|h| !h.is_null());
++    let same_text_style = match (text_style(a), text_style(b)) {
++        (Some(x), Some(y)) => x == y,
++        _ => a.text_style_name.eq_ignore_ascii_case(&b.text_style_name),
++    };
++    let edges = |s: &CellStyle| {
++        [&s.top_border, &s.right_border, &s.bottom_border, &s.left_border].map(CellBorder::clone)
++    };
++    (!sets(0x01) || a.alignment == b.alignment)
++        && (!sets(0x02) || a.fill_enabled == b.fill_enabled)
++        && (!sets(0x04) || a.background_color == b.background_color)
++        && (!sets(0x08) || a.content_color == b.content_color)
++        && (!sets(0x10) || same_text_style)
++        && (!sets(0x20) || a.text_height == b.text_height)
++        && edges(a).iter().zip(&edges(b)).enumerate().all(|(edge, (x, y))| {
++            (!sets(0x40 << edge) || x.color == y.color)
++                && (!sets(0x400 << edge) || x.line_weight == y.line_weight)
++                && (!sets(0x4000 << edge) || x.invisible == y.invisible)
++        })
++}
++
+ fn merge_contents(table: &mut Table, content: &Table) {
+     table.name.clone_from(&content.name);
+     table.description.clone_from(&content.description);
+@@ -328,13 +358,13 @@ fn merge_contents(table: &mut Table, content: &Table) {
+             .custom_data_items
+             .clone_from(&source.custom_data_items);
+     }
+-    for (row, source_row) in table.rows.iter_mut().zip(&content.rows) {
++    for (row_index, (row, source_row)) in table.rows.iter_mut().zip(&content.rows).enumerate() {
+         row.style.clone_from(&source_row.style);
+         row.style_id = source_row.style_id;
+         row.custom_data = source_row.custom_data;
+         row.custom_data_items
+             .clone_from(&source_row.custom_data_items);
+-        for (cell, source) in row.cells.iter_mut().zip(&source_row.cells) {
++        for (column, (cell, source)) in row.cells.iter_mut().zip(&source_row.cells).enumerate() {
+             cell.style_id = source.style_id;
+             cell.tooltip.clone_from(&source.tooltip);
+             cell.state |= source.state;
+@@ -397,7 +427,18 @@ fn merge_contents(table: &mut Table, content: &Table) {
+             let Some(from) = source.style.as_ref() else {
+                 continue;
+             };
+-            if cell.style.is_none() {
++            // The table record says of a cell what the older layout can. Where that is what the
++            // content's own style comes to there, the content's stands, with what the older layout
++            // has no bits for: the spacing between contents, the borders without an override, no
++            // colour as against the block's.
++            let older = content.legacy_layout_cell(row_index, column);
++            let same = cell.style.as_ref().is_none_or(|now| {
++                older
++                    .as_ref()
++                    .and_then(|cell| cell.style.as_ref())
++                    .is_some_and(|then| older_layout_agrees(now, then))
++            });
++            if same {
+                 cell.style = Some(from.clone());
+                 continue;
+             }
+diff --git a/tests/viewport_grid_flags.rs b/tests/viewport_grid_flags.rs
+index 00ffdfd..baead26 100644
+--- a/tests/viewport_grid_flags.rs
++++ b/tests/viewport_grid_flags.rs
+@@ -95,3 +95,23 @@ fn grid_behavior_survives_dxf_and_dwg_readback() {
+         }
+     }
+ }
++
++/// AutoCAD writes the grid's behaviour to R2000 and R2004 files too.
++#[test]
++fn grid_behavior_is_in_the_older_files_as_well() {
++    use acadrust::types::DxfVersion;
++    for version in [DxfVersion::AC1015, DxfVersion::AC1018] {
++        let mut doc = drawing(3);
++        doc.version = version;
++        let dxf = DxfReader::from_reader(Cursor::new(DxfWriter::new(&doc).write_to_vec().unwrap()))
++            .unwrap()
++            .read()
++            .unwrap();
++        let dwg = DwgReader::from_stream(Cursor::new(DwgWriter::write_to_vec(&doc).unwrap()))
++            .read()
++            .unwrap();
++        for restored in [dxf, dwg] {
++            assert_eq!(viewport(&restored).grid_flags.to_bits(), 3, "{version:?}");
++        }
++    }
++}

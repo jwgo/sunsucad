@@ -1,0 +1,788 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:59:19 +0900
+Subject: [PATCH] DWG writer: R2000 files as AutoCAD writes them
+
+- The second file header, which AutoCAD and the ODA put behind the object map,
+  is written. Its fields were decoded from their files: the one of an AutoCAD
+  file comes out byte for byte in the test. The sections stand in their order,
+  with the padding between classes and objects and the date and offset of the
+  objects in the free space section; the AuxHeader has the maintenance release
+  of the file header.
+- Table and multileader styles, materials and visual styles stay in an R2000
+  file when their class is declared, as they do in AutoCAD's.
+- The viewports of the layout in use get their viewport header records.
+- The BL after the drawing units of the header variables is 0, as in every
+  R2000 file at hand.
+---
+ .../dwg_stream_writers/aux_header_writer.rs   |  11 +-
+ .../dwg/dwg_stream_writers/header_writer.rs   |   3 +-
+ .../object_writer/entities.rs                 |   9 +-
+ .../object_writer/objects.rs                  |   4 +-
+ src/io/dwg/dwg_writer.rs                      | 132 ++++++---
+ src/io/dwg/file_headers/file_header_ac15.rs   | 257 ++++++++++++++----
+ tests/dwg_legacy_styles.rs                    |  16 +-
+ tests/roundtrip.rs                            |  12 +-
+ 8 files changed, 329 insertions(+), 115 deletions(-)
+
+diff --git a/src/io/dwg/dwg_stream_writers/aux_header_writer.rs b/src/io/dwg/dwg_stream_writers/aux_header_writer.rs
+index 2e264d6..2863908 100644
+--- a/src/io/dwg/dwg_stream_writers/aux_header_writer.rs
++++ b/src/io/dwg/dwg_stream_writers/aux_header_writer.rs
+@@ -57,11 +57,20 @@ pub fn dwg_maintenance_version(version: DxfVersion) -> i16 {
+ /// # Returns
+ /// Raw section bytes.
+ pub fn write_aux_header(version: DxfVersion, header: &HeaderVariables) -> Vec<u8> {
++    write_aux_header_of(version, dwg_maintenance_version(version), header)
++}
++
++/// [`write_aux_header`] with the maintenance release of the file header: an
++/// R2000 file has the same in both.
++pub fn write_aux_header_of(
++    version: DxfVersion,
++    maintenance_ver: i16,
++    header: &HeaderVariables,
++) -> Vec<u8> {
+     let dwg_version = DwgVersion::from_dxf_version(version).unwrap_or(DwgVersion::AC15);
+     let mut writer = DwgBitWriter::new(dwg_version, version);
+ 
+     let internal_ver = dwg_internal_version(version);
+-    let maintenance_ver: i16 = dwg_maintenance_version(version);
+     // R2018+ widens every maintenance field to RL. Writing RS there shifts the
+     // educational plot stamp onto the save counter, which flags the file as
+     // student-made.
+diff --git a/src/io/dwg/dwg_stream_writers/header_writer.rs b/src/io/dwg/dwg_stream_writers/header_writer.rs
+index 495d120..9f007a6 100644
+--- a/src/io/dwg/dwg_stream_writers/header_writer.rs
++++ b/src/io/dwg/dwg_stream_writers/header_writer.rs
+@@ -349,7 +349,8 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
+     w.write_variable_text("");
+     w.write_variable_text("");
+ 
+-    w.write_bit_long(24);
++    // 24 in later files; 0 in every R2000 file at hand, AutoCAD's and the ODA's.
++    w.write_bit_long(if v == DxfVersion::AC1015 { 0 } else { 24 });
+     w.write_bit_long(0);
+ 
+     // R13-R14 Only: BS unknown
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index bae3ecb..adbd3ca 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -2408,7 +2408,14 @@ impl<'a> DwgObjectWriter<'a> {
+ 
+         // R2000 (AC1015) only: VIEWPORT ENT HEADER
+         if self.version == crate::io::dwg::dwg_version::DwgVersion::AC15 {
+-            self.writer.write_handle(DwgReferenceType::HardPointer, 0);
++            let header = self
++                .document
++                .vx_table
++                .iter()
++                .find(|record| record.viewport == e.common.handle)
++                .map_or(0, |record| record.handle.value());
++            self.writer
++                .write_handle(DwgReferenceType::HardPointer, header);
+         }
+ 
+         // Named UCS and Base UCS handles (written for all versions)
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/objects.rs b/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
+index 8450b55..efa334e 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
+@@ -1552,12 +1552,12 @@ impl<'a> DwgObjectWriter<'a> {
+             Some(obj) if self.document.is_orphan_dimension_association(obj) => false,
+             Some(obj) => match obj {
+                 ObjectType::VisualStyle(_) => {
+-                    (self.version.r2004_plus()
++                    (self.version.r2000_plus()
+                         || self.document.dwg_source_version == Some(self.dxf_version))
+                         && self.document.classes.get_by_name("VISUALSTYLE").is_some()
+                 }
+                 ObjectType::Material(_) => {
+-                    (self.version.r2004_plus()
++                    (self.version.r2000_plus()
+                         || self.document.dwg_source_version == Some(self.dxf_version))
+                         && self.document.classes.get_by_name("MATERIAL").is_some()
+                 }
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index fc58a1b..9239249 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -1481,12 +1481,19 @@ fn add_missing_classes(document: &mut CadDocument) {
+ /// R14 and older expect a VxTable record per viewport. Style dictionaries are
+ /// removed before the version that introduced their objects.
+ fn prepare_legacy_document(document: &mut CadDocument) {
+-    if document.version <= DxfVersion::AC1014 {
++    if document.version <= DxfVersion::AC1015 {
++        // AutoCAD writes them to R2000 for the viewports of the layout in use only.
++        let sheet = (document.version == DxfVersion::AC1015).then(|| {
++            document
++                .block_records
++                .get("*Paper_Space")
++                .map_or(Handle::NULL, |record| record.handle)
++        });
+         let missing: Vec<_> = document
+             .entities()
+             .filter_map(|entity| match entity {
+                 crate::entities::EntityType::Viewport(viewport)
+-                    if !document
++                    if sheet.is_none_or(|sheet| viewport.common.owner_handle == sheet) && !document
+                         .vx_table
+                         .iter()
+                         .any(|record| record.viewport == viewport.common.handle) =>
+@@ -1500,8 +1507,10 @@ fn prepare_legacy_document(document: &mut CadDocument) {
+             let mut reserved = crate::tables::VxTableRecord::new("");
+             reserved.handle = document.allocate_handle();
+             reserved.is_xref_reference = true;
++            reserved.is_on = document.version == DxfVersion::AC1015;
+             document.vx_table.add_allow_duplicate(reserved);
+         }
++        let mut made = Vec::with_capacity(missing.len());
+         for (viewport, is_on) in missing {
+             let first = document.header.current_vx_handle.is_null();
+             let mut record = crate::tables::VxTableRecord::new(if first { "1" } else { "" });
+@@ -1512,17 +1521,31 @@ fn prepare_legacy_document(document: &mut CadDocument) {
+             if first {
+                 document.header.current_vx_handle = record.handle;
+             }
++            made.push(record);
++        }
++        // Each names the record behind it.
++        let behind: Vec<_> = made.iter().skip(1).map(|record| record.handle).collect();
++        for (record, next) in made.iter_mut().zip(behind) {
++            if document.version == DxfVersion::AC1015 {
++                record.previous_entry = next;
++            }
++        }
++        for record in made {
+             document.vx_table.add_allow_duplicate(record);
+         }
+     }
+ 
+-    // TABLESTYLE is an R2004 object. MLEADERSTYLE is an R2007 object.
+-    // R2004 saves keep ACAD_MLEADERSTYLE when that class is already declared,
+-    // in the pre-R2010 record layout. Older saves drop the dictionary and the
+-    // style object it holds.
++    // TABLESTYLE came with R2005, MLEADERSTYLE with R2008. AutoCAD writes both
++    // to R2000 and R2004 files all the same, as objects of a declared class,
++    // so they stay when their class is there; the style of multileaders in the
++    // pre-R2010 record layout. Older saves drop the dictionary and the style
++    // objects it holds.
+     use crate::objects::ObjectType;
+-    let keep_mleader_style = document.version >= DxfVersion::AC1018
+-        && document.classes.get_by_name("MLEADERSTYLE").is_some();
++    let declared = |class: &str| {
++        document.version >= DxfVersion::AC1015 && document.classes.get_by_name(class).is_some()
++    };
++    let keep_mleader_style = declared("MLEADERSTYLE");
++    let keep_table_style = document.version >= DxfVersion::AC1018 || declared("TABLESTYLE");
+     let root_handle = document.header.named_objects_dict_handle;
+     let mut obsolete = Vec::new();
+     if let Some(ObjectType::Dictionary(root)) = document.objects.get_mut(&root_handle) {
+@@ -1530,7 +1553,7 @@ fn prepare_legacy_document(document: &mut CadDocument) {
+             let remove = (name == "ACAD_MLEADERSTYLE"
+                 && document.version < DxfVersion::AC1021
+                 && !keep_mleader_style)
+-                || (name == "ACAD_TABLESTYLE" && document.version < DxfVersion::AC1018);
++                || (name == "ACAD_TABLESTYLE" && !keep_table_style);
+             if remove {
+                 obsolete.push(*handle);
+             }
+@@ -2081,11 +2104,12 @@ fn write_ac15<W: Write + Seek>(
+     // New documents do not carry source maintenance metadata. AC15 files use
+     // the established R2000-era default rather than zero, which strict
+     // readers reject in the file header.
+-    fhw.set_maintenance_version(if document.maintenance_version == 0 {
++    let release = if document.maintenance_version == 0 {
+         15
+     } else {
+         document.maintenance_version
+-    });
++    };
++    fhw.set_maintenance_version(release);
+     fhw.set_code_page(crate::io::dxf::code_page::dwg_code_page_index(
+         &document.header.code_page,
+     ));
+@@ -2135,32 +2159,54 @@ fn write_ac15<W: Write + Seek>(
+     // ── Section: AcDbObjects (pre-computed) ──
+     fhw.add_section(section_names::ACDB_OBJECTS, obj_data);
+ 
+-    // ── Section: ObjFreeSpace ──
+-    let obj_free_space = build_obj_free_space(version, document, handle_map_u32.len());
+-    fhw.add_section(section_names::OBJ_FREE_SPACE, obj_free_space);
+-
+     // ── Section: Template ──
+     let template = build_template(&[], document.header.measurement)?;
+     fhw.add_section(section_names::TEMPLATE, template);
+ 
+-    // ── Section: AuxHeader (uses corrected HANDSEED) ──
+-    let aux_data = aux_header_writer::write_aux_header(version, &corrected_header);
+-    fhw.add_section(section_names::AUX_HEADER, aux_data);
++    let is_r2000 = version >= DxfVersion::AC1015;
++    if is_r2000 {
++        // ── Section: AuxHeader (uses corrected HANDSEED) ──
++        let aux_data = aux_header_writer::write_aux_header_of(
++            version,
++            i16::from(release),
++            &corrected_header,
++        );
++        fhw.add_section(section_names::AUX_HEADER, aux_data);
++        // ── Section: Preview ──
++        // Its image `start` fields are absolute file offsets.
++        let preview_base = fhw.section_offset(section_names::PREVIEW) as u64;
++        let preview_data =
++            crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base);
++        fhw.add_section(section_names::PREVIEW, preview_data);
++        fhw.add_padding();
++    }
+ 
+-    // ── Section: Handles (must be last — needs objects offset) ──
++    // ── Section: Handles (needs the objects' offset, and so all in front of them) ──
+     let section_offset = fhw.handle_section_offset() as i32;
+     let handle_map_i64: Vec<(u64, i64)> =
+         handle_map_u32.iter().map(|&(h, o)| (h, o as i64)).collect();
+     let handles_data = handle_writer::write_handles(&handle_map_i64, section_offset);
+     fhw.add_section(section_names::HANDLES, handles_data);
+ 
+-    // ── Section: Preview ──
+-    // Preview is the last section, so its file offset is known now; the
+-    // container's image `start` fields are absolute file offsets relative to it.
+-    let preview_base = fhw.pending_section_offset() as u64;
+-    let preview_data =
+-        crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base);
+-    fhw.add_section(section_names::PREVIEW, preview_data);
++    // ── Section: ObjFreeSpace ──
++    let obj_free_space = build_obj_free_space(
++        version,
++        &corrected_header,
++        handle_map_u32.len(),
++        fhw.handle_section_offset() as u32,
++    );
++    fhw.add_section(section_names::OBJ_FREE_SPACE, obj_free_space);
++
++    if is_r2000 {
++        // ── Second file header (needs every section but the template) ──
++        fhw.add_second_header(&corrected_header);
++    } else {
++        // ── Section: Preview, the last one ──
++        let preview_base = fhw.section_offset(section_names::PREVIEW) as u64;
++        let preview_data =
++            crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base);
++        fhw.add_section(section_names::PREVIEW, preview_data);
++    }
+ 
+     // ── Write final file ──
+     fhw.write_file(output)?;
+@@ -2343,7 +2389,7 @@ fn write_ac18<W: Write + Seek>(
+     }
+ 
+     // ── Section: ObjFreeSpace ──
+-    let obj_free_space = build_obj_free_space(version, document, handle_map_u32.len());
++    let obj_free_space = build_obj_free_space(version, &corrected_header, handle_map_u32.len(), 0);
+     fhw.add_section(
+         output,
+         section_names::OBJ_FREE_SPACE,
+@@ -2462,7 +2508,7 @@ fn write_ac21_impl<W: Write + Seek>(
+     }
+ 
+     // ObjFreeSpace
+-    let obj_free_space = build_obj_free_space(version, document, handle_map_u32.len());
++    let obj_free_space = build_obj_free_space(version, &corrected_header, handle_map_u32.len(), 0);
+     fhw.add_section(output, section_names::OBJ_FREE_SPACE, &obj_free_space)?;
+ 
+     // Template
+@@ -2515,8 +2561,9 @@ fn write_ac21_impl<W: Write + Seek>(
+ /// Matches the reference `writeObjFreeSpace`.
+ fn build_obj_free_space(
+     version: DxfVersion,
+-    document: &CadDocument,
++    header: &HeaderVariables,
+     handle_count: usize,
++    objects_offset: u32,
+ ) -> Vec<u8> {
+     // R2004+: 64-bit fields, 8 + 8 + 8 + 1 + 4 × 16 = 89 bytes.
+     if version >= DxfVersion::AC1018 {
+@@ -2539,16 +2586,17 @@ fn build_obj_free_space(
+     // UInt32: approximate number of objects (handles)
+     data.extend_from_slice(&(handle_count as u32).to_le_bytes());
+ 
+-    // Julian datetime (8 bytes)
+-    // For simplicity, write zeros (ODA-compatible)
+-    if version >= DxfVersion::AC1015 {
+-        let _ = &document.header; // future: use TDUPDATE
+-    }
+-    data.extend_from_slice(&0i32.to_le_bytes()); // jdate
+-    data.extend_from_slice(&0i32.to_le_bytes()); // milli
++    // TDUPDATE: Julian day and milliseconds. R13 and R14 are left as they were.
++    let updated = if version >= DxfVersion::AC1015 {
++        header.universal_update_or_local()
++    } else {
++        0.0
++    };
++    data.extend_from_slice(&(updated as i32).to_le_bytes());
++    data.extend_from_slice(&(((updated - updated.trunc()) * 86_400_000.0) as i32).to_le_bytes());
+ 
+-    // UInt32: offset of objects section (0 for paged format)
+-    data.extend_from_slice(&0u32.to_le_bytes());
++    // UInt32: file offset of the objects
++    data.extend_from_slice(&objects_offset.to_le_bytes());
+ 
+     // UInt8: number of 64-bit values that follow (ODA writes 4)
+     data.push(4);
+@@ -3646,14 +3694,14 @@ mod tests {
+     #[test]
+     fn test_build_obj_free_space() {
+         let doc = CadDocument::new();
+-        let data = build_obj_free_space(DxfVersion::AC1015, &doc, 42);
++        let data = build_obj_free_space(DxfVersion::AC1015, &doc.header, 42, 7);
+         // Int32(0) + UInt32(42) + 8 date + UInt32(0) + 1 + 32
+         assert_eq!(data.len(), 4 + 4 + 8 + 4 + 1 + 32);
+         // Check handle count at offset 4
+         let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+         assert_eq!(count, 42);
+ 
+-        let data = build_obj_free_space(DxfVersion::AC1032, &doc, 0xA5);
++        let data = build_obj_free_space(DxfVersion::AC1032, &doc.header, 0xA5, 0);
+         assert_eq!(data.len(), 89);
+         assert_eq!(&data[8..16], &0xA5u64.to_le_bytes());
+         assert_eq!(data[24], 4);
+@@ -3839,7 +3887,9 @@ mod tests {
+         let mut expected = doc.classes.clone();
+         expected.retain_legacy_dwg_classes();
+         assert_eq!(decoded.classes.len(), expected.len());
+-        assert_eq!(decoded.objects.len(), 14); // includes AcDbVariableDictionary (#408)
++        // Includes AcDbVariableDictionary (#408) and the table and multileader
++        // style dictionaries with their Standard styles.
++        assert_eq!(decoded.objects.len(), 18);
+     }
+ 
+     #[test]
+diff --git a/src/io/dwg/file_headers/file_header_ac15.rs b/src/io/dwg/file_headers/file_header_ac15.rs
+index 67647b8..1f5eaff 100644
+--- a/src/io/dwg/file_headers/file_header_ac15.rs
++++ b/src/io/dwg/file_headers/file_header_ac15.rs
+@@ -13,17 +13,20 @@
+ //!   Code page (2 bytes) + record count (4 bytes)
+ //!   6 × Section locator records (9 bytes each)
+ //!   CRC-16 (2 bytes) + end sentinel (16 bytes)
++//! [AuxHeader]
++//! [Preview]
+ //! [Header Variables]
+ //! [Classes]
+-//! [ObjFreeSpace]
+-//! [Template]
+-//! [AuxHeader]
++//! [512 zero bytes]
+ //! [AcDbObjects]
+ //! [Handles]
+-//! [Preview]
++//! [ObjFreeSpace]
++//! [Second file header]
++//! [Template]
+ //! ```
+ //!
+-//! Based on the reference `DwgFileHeaderWriterAC15`.
++//! That is R2000; R13 and R14 have no AuxHeader, padding or second header here
++//! and keep the preview at the end.
+ 
+ use byteorder::{LittleEndian, WriteBytesExt};
+ use indexmap::IndexMap;
+@@ -33,10 +36,26 @@ use super::section_definition::{end_sentinels, names};
+ use super::section_descriptor::DwgSectionLocatorRecord;
+ use crate::error::DxfError;
+ use crate::io::dwg::crc;
++use crate::io::dwg::dwg_stream_writers::DwgBitWriter;
++use crate::io::dwg::dwg_version::DwgVersion;
+ use crate::types::DxfVersion;
+ 
++/// Release and maintenance release of the application that wrote the file.
++const APPLICATION: [u8; 2] = [0x1B, 0x19];
+ const FILE_HEADER_SIZE_R13_R14: usize = 0x58;
+ const FILE_HEADER_SIZE_R2000: usize = 0x61;
++/// Zero bytes between classes and objects, as the ODA writes them (Open Design
++/// Specification, 3.1: "PADDING").
++const PADDING: &str = "padding";
++const PADDING_SIZE: usize = 0x200;
++/// The second file header, before the template.
++const SECOND_HEADER: &str = "second header";
++const SECOND_HEADER_START: [u8; 16] = [
++    0xD4, 0x7B, 0x21, 0xCE, 0x28, 0x93, 0x9F, 0xBF, 0x53, 0x24, 0x40, 0x09, 0x12, 0x3C, 0xAA, 0x01,
++];
++const SECOND_HEADER_END: [u8; 16] = [
++    0x2B, 0x84, 0xDE, 0x31, 0xD7, 0x6C, 0x60, 0x40, 0xAC, 0xDB, 0xBF, 0xF6, 0xED, 0xC3, 0x55, 0xFE,
++];
+ #[cfg(test)]
+ const FILE_HEADER_SIZE: usize = FILE_HEADER_SIZE_R2000;
+ 
+@@ -49,6 +68,8 @@ pub struct DwgFileHeaderWriterAC15 {
+     version: DxfVersion,
+     /// ACAD maintenance release version at file-header offset 0x0B.
+     maintenance_version: u8,
++    /// Release of the application that wrote the file.
++    application: [u8; 2],
+     /// Compact DWG code-page index.
+     code_page: u16,
+     /// Ordered map of section name → (locator record, section data).
+@@ -66,35 +87,26 @@ impl DwgFileHeaderWriterAC15 {
+         let mut records = IndexMap::new();
+ 
+         if version >= DxfVersion::AC1015 {
+-            // Preserve the established R2000 physical section order.
+-            records.insert(
+-                names::HEADER.to_string(),
+-                (DwgSectionLocatorRecord::new(Some(0)), None),
+-            );
+-            records.insert(
+-                names::CLASSES.to_string(),
+-                (DwgSectionLocatorRecord::new(Some(1)), None),
+-            );
+-            records.insert(
+-                names::OBJ_FREE_SPACE.to_string(),
+-                (DwgSectionLocatorRecord::new(Some(3)), None),
+-            );
+-            records.insert(
+-                names::TEMPLATE.to_string(),
+-                (DwgSectionLocatorRecord::new(Some(4)), None),
+-            );
+-            records.insert(
+-                names::AUX_HEADER.to_string(),
+-                (DwgSectionLocatorRecord::new(Some(5)), None),
+-            );
+-            records.insert(
+-                names::ACDB_OBJECTS.to_string(),
+-                (DwgSectionLocatorRecord::new(None), None),
+-            );
+-            records.insert(
+-                names::HANDLES.to_string(),
+-                (DwgSectionLocatorRecord::new(Some(2)), None),
+-            );
++            // The order AutoCAD and the ODA write: the preview right behind the
++            // AuxHeader, the objects between classes and object map, and at the
++            // end the second file header with the template behind it.
++            for (name, number) in [
++                (names::AUX_HEADER, Some(5)),
++                (names::PREVIEW, None),
++                (names::HEADER, Some(0)),
++                (names::CLASSES, Some(1)),
++                (PADDING, None),
++                (names::ACDB_OBJECTS, None),
++                (names::HANDLES, Some(2)),
++                (names::OBJ_FREE_SPACE, Some(3)),
++                (SECOND_HEADER, None),
++                (names::TEMPLATE, Some(4)),
++            ] {
++                records.insert(
++                    name.to_string(),
++                    (DwgSectionLocatorRecord::new(number), None),
++                );
++            }
+         } else {
+             // R13/R14 have five locator records and no AuxHeader. Their
+             // object stream begins immediately after Classes.
+@@ -123,14 +135,14 @@ impl DwgFileHeaderWriterAC15 {
+                 (DwgSectionLocatorRecord::new(Some(4)), None),
+             );
+         }
+-        records.insert(
+-            names::PREVIEW.to_string(),
+-            (DwgSectionLocatorRecord::new(None), None),
+-        );
++        records
++            .entry(names::PREVIEW.to_string())
++            .or_insert_with(|| (DwgSectionLocatorRecord::new(None), None));
+ 
+         Self {
+             version,
+             maintenance_version: 15,
++            application: APPLICATION,
+             code_page: 30,
+             records,
+         }
+@@ -141,6 +153,11 @@ impl DwgFileHeaderWriterAC15 {
+         self.maintenance_version = maintenance_version;
+     }
+ 
++    #[cfg(test)]
++    fn set_application(&mut self, application: [u8; 2]) {
++        self.application = application;
++    }
++
+     pub fn set_code_page(&mut self, code_page: u16) {
+         self.code_page = code_page;
+     }
+@@ -156,35 +173,100 @@ impl DwgFileHeaderWriterAC15 {
+         }
+     }
+ 
+-    /// File offset where the next section added will begin.
+-    ///
+-    /// Equals the file header size plus every section already added. Because the
+-    /// Preview is added last, calling this right before adding it yields the
+-    /// Preview's file offset — the `base` its container's absolute image offsets
+-    /// are relative to.
+-    pub fn pending_section_offset(&self) -> usize {
++    /// File offset at which the section `name` begins, given the sections in
++    /// front of it, which must be added already.
++    pub fn section_offset(&self, name: &str) -> usize {
+         self.file_header_size()
+             + self
+                 .records
+-                .values()
+-                .map(|(_, d)| d.as_ref().map_or(0, |d| d.len()))
++                .iter()
++                .take_while(|(n, _)| n.as_str() != name)
++                .map(|(_, (_, d))| d.as_ref().map_or(0, |d| d.len()))
+                 .sum::<usize>()
+     }
+ 
++    /// Pad the space between classes and objects.
++    pub fn add_padding(&mut self) {
++        self.add_section(PADDING, vec![0; PADDING_SIZE]);
++    }
++
++    /// Add the second file header of an R2000 file (Open Design Specification,
++    /// chapter 26, and the files AutoCAD 2000 to 2018 and the ODA write): the
++    /// identification of the first, the sections once more, and the handles a
++    /// recovery starts from. Every section but the template must be added
++    /// already; as in those files, the template's record stays empty.
++    pub fn add_second_header(&mut self, header: &crate::document::HeaderVariables) {
++        self.set_record_seekers();
++        let location = self.section_offset(SECOND_HEADER);
++        let data = self.second_header(location, header);
++        self.add_section(SECOND_HEADER, data);
++    }
++
++    fn second_header(&self, location: usize, header: &crate::document::HeaderVariables) -> Vec<u8> {
++        let mut w = DwgBitWriter::new(DwgVersion::AC15, self.version);
++        w.write_bit_long(location as i32);
++        w.write_bytes(self.version.as_str().as_bytes());
++        w.write_bytes(&[0, 0, 0, 0, 0, self.maintenance_version, 1]);
++        w.write_bit_short(i16::from_le_bytes(self.application));
++        w.write_raw_ushort(self.code_page);
++        let mut locators: Vec<_> = self
++            .records
++            .values()
++            .filter_map(|(r, _)| r.number.map(|n| (n, r.seeker as i32, r.size as i32)))
++            .collect();
++        locators.sort_unstable_by_key(|(number, ..)| *number);
++        w.write_bit_long(locators.len() as i32);
++        for (number, seeker, size) in locators {
++            let empty = size == 0 || number == 4;
++            w.write_byte(number);
++            w.write_bit_long(if empty { 0 } else { seeker });
++            w.write_bit_long(if empty { 0 } else { size });
++        }
++        let handles = [
++            header.handle_seed,
++            header.block_control_handle.value(),
++            header.layer_control_handle.value(),
++            header.style_control_handle.value(),
++            header.linetype_control_handle.value(),
++            header.view_control_handle.value(),
++            header.ucs_control_handle.value(),
++            header.vport_control_handle.value(),
++            header.appid_control_handle.value(),
++            header.dimstyle_control_handle.value(),
++            header.vpent_hdr_control_handle.value(),
++            header.named_objects_dict_handle.value(),
++            header.current_multiline_style_handle.value(),
++            header.acad_group_dict_handle.value(),
++        ];
++        w.write_bit_short(handles.len() as i16);
++        for (index, handle) in handles.into_iter().enumerate() {
++            let bytes = handle.to_be_bytes();
++            let bytes = &bytes[handle.leading_zeros() as usize / 8..];
++            w.write_byte(bytes.len() as u8);
++            w.write_byte(index as u8);
++            w.write_bytes(bytes);
++        }
++        let body = w.into_bytes();
++        // The size counts itself, the CRC and the eight bytes after it, which
++        // the ODA leaves at zero.
++        let size = 4 + body.len() + 2 + 8;
++        let mut data = SECOND_HEADER_START.to_vec();
++        data.extend_from_slice(&(size as u32).to_le_bytes());
++        data.extend_from_slice(&body);
++        let crc = crc::crc16(crc::CRC16_SEED, &data[16..]);
++        data.extend_from_slice(&crc.to_le_bytes());
++        data.extend_from_slice(&[0; 8]);
++        data.extend_from_slice(&SECOND_HEADER_END);
++        data
++    }
++
+     /// Get the file offset where the AcDbObjects section starts.
+     ///
+     /// This is used by the object writer to compute absolute handle→offset
+     /// mappings. Returns the sum of the file header size and all section
+     /// sizes before AcDbObjects.
+     pub fn handle_section_offset(&self) -> usize {
+-        let mut offset = self.file_header_size();
+-        for (name, (_, data)) in &self.records {
+-            if name == names::ACDB_OBJECTS {
+-                break;
+-            }
+-            offset += data.as_ref().map_or(0, |d| d.len());
+-        }
+-        offset
++        self.section_offset(names::ACDB_OBJECTS)
+     }
+ 
+     /// Write the complete DWG file to the output stream.
+@@ -228,7 +310,7 @@ impl DwgFileHeaderWriterAC15 {
+ 
+         // 0x11: application/version bytes. The AC15 reader and the known-good
+         // R2000 fixtures use this fixed pair for the whole R13-R2000 family.
+-        buf.extend_from_slice(&[0x1B, 0x19]);
++        buf.extend_from_slice(&self.application);
+ 
+         // 0x13: Compact DWG code-page index.
+         buf.write_u16::<LittleEndian>(self.code_page)?;
+@@ -312,7 +394,7 @@ mod tests {
+     #[test]
+     fn test_new_creates_all_sections() {
+         let writer = DwgFileHeaderWriterAC15::new(DxfVersion::AC1015);
+-        assert_eq!(writer.records.len(), 8);
++        assert_eq!(writer.records.len(), 10);
+ 
+         // Verify numbered records
+         assert_eq!(writer.records[names::HEADER].0.number, Some(0));
+@@ -336,9 +418,10 @@ mod tests {
+         writer.add_section(names::OBJ_FREE_SPACE, vec![0; 10]);
+         writer.add_section(names::TEMPLATE, vec![0; 20]);
+         writer.add_section(names::AUX_HEADER, vec![0; 30]);
++        writer.add_padding();
+ 
+-        // Offset = FILE_HEADER_SIZE + 100 + 50 + 10 + 20 + 30 = 0x61 + 210 = 307
+-        assert_eq!(writer.handle_section_offset(), FILE_HEADER_SIZE + 210);
++        // The free space and the template come behind the objects.
++        assert_eq!(writer.handle_section_offset(), FILE_HEADER_SIZE + 30 + 100 + 50 + 0x200);
+     }
+ 
+     #[test]
+@@ -486,6 +569,62 @@ mod tests {
+         assert_eq!(classes_rec.2, 50);
+     }
+ 
++    /// The second header of ACadSharp's `sample_AC1015.dwg` (MIT), which
++    /// AutoCAD wrote, comes out byte for byte (but for the eight bytes behind its CRC, which
++    /// AutoCAD fills with a value of its own and the ODA leaves at zero).
++    #[test]
++    fn the_second_header_is_autocads() {
++        let mut writer = DwgFileHeaderWriterAC15::new(DxfVersion::AC1015);
++        writer.set_application([0x21, 0xFF]);
++        for (name, seeker, size) in [
++            (names::HEADER, 13563, 575),
++            (names::CLASSES, 14138, 3514),
++            (names::HANDLES, 1_294_004, 3354),
++            (names::OBJ_FREE_SPACE, 0, 0),
++            (names::TEMPLATE, 1_297_507, 4),
++            (names::AUX_HEADER, 97, 123),
++        ] {
++            let record = &mut writer.records.get_mut(name).unwrap().0;
++            (record.seeker, record.size) = (seeker, size);
++        }
++        let h = crate::types::Handle::new;
++        let header = crate::document::HeaderVariables {
++            handle_seed: 0x10F7,
++            block_control_handle: h(1),
++            layer_control_handle: h(2),
++            style_control_handle: h(3),
++            linetype_control_handle: h(5),
++            view_control_handle: h(6),
++            ucs_control_handle: h(7),
++            vport_control_handle: h(8),
++            appid_control_handle: h(9),
++            dimstyle_control_handle: h(10),
++            vpent_hdr_control_handle: h(0xE45),
++            named_objects_dict_handle: h(0xC),
++            current_multiline_style_handle: h(0x17),
++            acad_group_dict_handle: h(0xD),
++            ..Default::default()
++        };
++        let made = writer.second_header(1_297_358, &header);
++        let theirs: &[u8] = &[
++            0xD4, 0x7B, 0x21, 0xCE, 0x28, 0x93, 0x9F, 0xBF, 0x53, 0x24, 0x40, 0x09, 0x12, 0x3C, 0xAA, 0x01,
++            0x75, 0x00, 0x00, 0x00, 0x33, 0xB2, 0xC4, 0xC0, 0x10, 0x50, 0xCC, 0x4C, 0x0C, 0x4D, 0x40, 0x00,
++            0x00, 0x00, 0x00, 0x03, 0xC0, 0x42, 0x1F, 0xF1, 0xE0, 0x04, 0x18, 0x00, 0xFB, 0x34, 0x00, 0x00,
++            0x0F, 0xC0, 0x80, 0x00, 0x00, 0x43, 0xA3, 0x70, 0x00, 0x02, 0xE8, 0x34, 0x00, 0x00, 0x08, 0xB4,
++            0xBE, 0x13, 0x00, 0x06, 0x83, 0x40, 0x00, 0x00, 0xE8, 0x12, 0x81, 0x56, 0x15, 0xED, 0x0E, 0x02,
++            0x00, 0x10, 0xF7, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x01, 0x03, 0x03, 0x01, 0x04, 0x05, 0x01,
++            0x05, 0x06, 0x01, 0x06, 0x07, 0x01, 0x07, 0x08, 0x01, 0x08, 0x09, 0x01, 0x09, 0x0A, 0x02, 0x0A,
++            0x0E, 0x45, 0x01, 0x0B, 0x0C, 0x01, 0x0C, 0x17, 0x01, 0x0D, 0x0D, 0xE8, 0xAD, 0xA6, 0x96, 0x58,
++            0x9F, 0x8D, 0xFD, 0xD2, 0xFD, 0x2B, 0x84, 0xDE, 0x31, 0xD7, 0x6C, 0x60, 0x40, 0xAC, 0xDB, 0xBF,
++            0xF6, 0xED, 0xC3, 0x55, 0xFE,
++        ];
++        assert_eq!(made.len(), theirs.len());
++        let junk = theirs.len() - 24..theirs.len() - 16;
++        for (i, (a, b)) in made.iter().zip(theirs).enumerate() {
++            assert!(a == b || junk.contains(&i), "byte {i}: {a:#04x}, AutoCAD {b:#04x}");
++        }
++    }
++
+     #[test]
+     fn test_file_header_crc() {
+         let mut writer = DwgFileHeaderWriterAC15::new(DxfVersion::AC1015);
+diff --git a/tests/dwg_legacy_styles.rs b/tests/dwg_legacy_styles.rs
+index d6f0bec..edf02e5 100644
+--- a/tests/dwg_legacy_styles.rs
++++ b/tests/dwg_legacy_styles.rs
+@@ -1,8 +1,9 @@
+-//! Style dictionaries follow the version that introduced their objects.
++//! Style dictionaries go to every version AutoCAD writes them to.
+ //!
+-//! TABLESTYLE is kept from R2004 (AC1018). MLEADERSTYLE is kept from R2007
+-//! (AC1021), and also on R2004 when the MLEADERSTYLE class is already
+-//! declared. Earlier saves drop the dictionary and the style it holds.
++//! TABLESTYLE came with R2005 and MLEADERSTYLE with R2008, but AutoCAD writes
++//! both to R2000 and R2004 files as objects of a declared class: they are kept
++//! from R2000 (AC1015) when the class is there. Earlier saves drop the
++//! dictionary and the style it holds.
+ 
+ use acadrust::objects::ObjectType;
+ use acadrust::types::DxfVersion;
+@@ -56,18 +57,19 @@ fn write_at(doc: &CadDocument, version: DxfVersion) -> CadDocument {
+     back
+ }
+ 
++/// The fixture declares the TABLESTYLE class.
+ fn keeps(version: DxfVersion, name: &str, mleader_class: bool) -> bool {
+     match name {
+-        "ACAD_TABLESTYLE" => version >= DxfVersion::AC1018,
++        "ACAD_TABLESTYLE" => version >= DxfVersion::AC1015,
+         "ACAD_MLEADERSTYLE" => {
+-            version >= DxfVersion::AC1021 || (version >= DxfVersion::AC1018 && mleader_class)
++            version >= DxfVersion::AC1021 || (version >= DxfVersion::AC1015 && mleader_class)
+         }
+         _ => false,
+     }
+ }
+ 
+ #[test]
+-fn legacy_writes_keep_styles_only_from_their_introduction_version() {
++fn legacy_writes_keep_declared_styles() {
+     let input = read(FIXTURE);
+     let (want_tables, want_leaders, want_entries) = styles(&input);
+     assert!(
+diff --git a/tests/roundtrip.rs b/tests/roundtrip.rs
+index 34a4fdc..199be43 100644
+--- a/tests/roundtrip.rs
++++ b/tests/roundtrip.rs
+@@ -1458,9 +1458,15 @@ fn dwg_roundtrip_deep_r2000() {
+     let rt = dwg_roundtrip(&doc);
+     let report = compare_documents(&doc, &rt);
+     assert_eq!(rt.classes.len(), 38);
+-    assert_eq!(rt.objects.len(), 14); // includes AcDbVariableDictionary (#408)
+-
+-    let expected_profile_changes = ["Object count mismatch:", "Class count mismatch:"];
++    // Includes AcDbVariableDictionary (#408) and the table and multileader styles.
++    assert_eq!(rt.objects.len(), 18);
++
++    // The multileader styles carry their version under ACAD_MLEADERVER.
++    let expected_profile_changes = [
++        "Object count mismatch:",
++        "Class count mismatch:",
++        "AppId table count mismatch: 4 vs 5",
++    ];
+     let unexpected = DiffReport {
+         differences: report
+             .differences
