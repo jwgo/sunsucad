@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christopher Overbeck <coverbeck@catiglass.com>
+Date: Fri, 25 Dec 2026 13:03:22 +0900
+Subject: [PATCH] DXF writer: a draw order changed after reading is written as
+ changed
+
+Ported from acadrust 20c3d266 (#1129).
+---
+ src/io/dxf/reader/section_reader.rs |  36 +--------
+ src/io/dxf/writer/section_writer.rs |   3 +-
+ src/objects/sort_entities_table.rs  |  58 +++++++++++++++
+ tests/draw_order_sort_keys.rs       | 109 ++++++++++++++++++++++++++++
+ 4 files changed, 170 insertions(+), 36 deletions(-)
+ create mode 100644 tests/draw_order_sort_keys.rs
+
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index cb09458..c7be304 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -22412,11 +22412,7 @@ impl<'a> SectionReader<'a> {
+         &mut self,
+         version: crate::types::DxfVersion,
+     ) -> Result<Option<SortEntitiesTable>> {
+-        let mut set = SortEntitiesTable::new();
+-        let mut entity_handle: Option<Handle> = None;
+         let mut raw_dxf_codes = Vec::new();
+-        let mut in_group = false;
+-        let mut in_table = false;
+ 
+         while let Some(pair) = self.reader.read_pair()? {
+             if pair.code == 0 {
+@@ -22424,39 +22420,9 @@ impl<'a> SectionReader<'a> {
+                 break;
+             }
+             raw_dxf_codes.push((pair.code, pair.value_string.clone()));
+-            match pair.code {
+-                102 => in_group = pair.value_string.trim().starts_with('{'),
+-                100 => in_table = pair.value_string.trim() == "AcDbSortentsTable",
+-                // The owner dictionary precedes the subclass marker; the 330
+-                // inside AcDbSortentsTable is the block record.
+-                330 if !in_group && !in_table => {
+-                    if let Ok(h) = u64::from_str_radix(pair.value_string.trim(), 16) {
+-                        set.owner_handle = Handle::new(h);
+-                    }
+-                }
+-                5 => {
+-                    if let Ok(h) = u64::from_str_radix(&pair.value_string, 16) {
+-                        if set.handle.is_null() {
+-                            set.handle = Handle::new(h);
+-                        } else if let Some(eh) = entity_handle.take() {
+-                            set.add_entry(eh, Handle::new(h));
+-                        }
+-                    }
+-                }
+-                330 if in_table => {
+-                    if let Ok(h) = u64::from_str_radix(&pair.value_string, 16) {
+-                        set.block_owner_handle = Handle::new(h);
+-                    }
+-                }
+-                331 => {
+-                    if let Ok(h) = u64::from_str_radix(&pair.value_string, 16) {
+-                        entity_handle = Some(Handle::new(h));
+-                    }
+-                }
+-                _ => {}
+-            }
+         }
+ 
++        let mut set = SortEntitiesTable::from_dxf_codes(&raw_dxf_codes);
+         set.raw_dxf_codes = Some(raw_dxf_codes);
+         set.raw_dxf_version = Some(version);
+         Ok(Some(set))
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index 6f2e4b5..716753f 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -9379,7 +9379,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         document: &CadDocument,
+     ) -> Result<()> {
+         self.writer.write_string(0, "SORTENTSTABLE")?;
+-        if table.raw_dxf_version == Some(self.dxf_version) {
++        // The groups the table was read with stand for it only until it is edited.
++        if table.raw_dxf_version == Some(self.dxf_version) && table.raw_dxf_is_current() {
+             if let Some(raw_dxf_codes) = &table.raw_dxf_codes {
+                 for (code, value) in raw_dxf_codes {
+                     self.writer.write_string(*code, value)?;
+diff --git a/src/objects/sort_entities_table.rs b/src/objects/sort_entities_table.rs
+index c357203..2d2023f 100644
+--- a/src/objects/sort_entities_table.rs
++++ b/src/objects/sort_entities_table.rs
+@@ -128,6 +128,64 @@ impl SortEntitiesTable {
+         }
+     }
+ 
++    /// The table that the groups of one SORTENTSTABLE object describe.
++    pub(crate) fn from_dxf_codes(codes: &[(i32, String)]) -> Self {
++        let mut set = SortEntitiesTable::new();
++        let mut entity_handle: Option<Handle> = None;
++        let mut in_group = false;
++        let mut in_table = false;
++        for (code, value) in codes {
++            match *code {
++                102 => in_group = value.trim().starts_with('{'),
++                100 => in_table = value.trim() == Self::SUBCLASS_MARKER,
++                // The owner dictionary precedes the subclass marker; the 330
++                // inside AcDbSortentsTable is the block record.
++                330 if !in_group && !in_table => {
++                    if let Ok(h) = u64::from_str_radix(value.trim(), 16) {
++                        set.owner_handle = Handle::new(h);
++                    }
++                }
++                5 => {
++                    if let Ok(h) = u64::from_str_radix(value, 16) {
++                        if set.handle.is_null() {
++                            set.handle = Handle::new(h);
++                        } else if let Some(eh) = entity_handle.take() {
++                            set.add_entry(eh, Handle::new(h));
++                        }
++                    }
++                }
++                330 if in_table => {
++                    if let Ok(h) = u64::from_str_radix(value, 16) {
++                        set.block_owner_handle = Handle::new(h);
++                    }
++                }
++                331 => {
++                    if let Ok(h) = u64::from_str_radix(value, 16) {
++                        entity_handle = Some(Handle::new(h));
++                    }
++                }
++                _ => {}
++            }
++        }
++        set
++    }
++
++    /// Whether `raw_dxf_codes` still describe this table: the same handles
++    /// and the same key for every entry.
++    pub(crate) fn raw_dxf_is_current(&self) -> bool {
++        self.raw_dxf_codes.as_ref().is_some_and(|codes| {
++            let read = Self::from_dxf_codes(codes);
++            read.handle == self.handle
++                && read.owner_handle == self.owner_handle
++                && read.block_owner_handle == self.block_owner_handle
++                && read.entries.len() == self.entries.len()
++                && read
++                    .entries
++                    .iter()
++                    .all(|e| self.get_sort_handle(e.entity_handle) == Some(e.sort_handle))
++        })
++    }
++
+     /// Returns the number of entries in the table.
+     pub fn len(&self) -> usize {
+         self.entries.len()
+diff --git a/tests/draw_order_sort_keys.rs b/tests/draw_order_sort_keys.rs
+new file mode 100644
+index 0000000..b679f5a
+--- /dev/null
++++ b/tests/draw_order_sort_keys.rs
+@@ -0,0 +1,109 @@
++//! A draw-order table read from DXF and then edited is written as edited,
++//! not as it was read.
++
++use acadrust::entities::{EntityType, Line};
++use acadrust::objects::{ObjectType, SortEntitiesTable};
++use acadrust::types::{DxfVersion, Vector3};
++use acadrust::{CadDocument, DxfReader, DxfWriter, Handle};
++use std::io::Cursor;
++
++/// Two lines in model space, `first` created before `second`.
++fn drawing(version: DxfVersion) -> (CadDocument, Handle, Handle) {
++    let mut doc = CadDocument::with_version(version);
++    let mut line = |y: f64| {
++        doc.add_entity(EntityType::Line(Line::from_points(
++            Vector3::new(0.0, y, 0.0),
++            Vector3::new(10.0, y, 0.0),
++        )))
++        .unwrap()
++    };
++    let (first, second) = (line(0.0), line(1.0));
++    (doc, first, second)
++}
++
++fn add_table(doc: &mut CadDocument, entries: &[(Handle, Handle)]) {
++    let model = doc.block_records.get("*Model_Space").unwrap().handle;
++    let mut table = SortEntitiesTable::for_block(model);
++    table.handle = doc.allocate_handle();
++    table.owner_handle = doc.ensure_extension_dictionary(model);
++    for (entity, key) in entries {
++        table.add_entry(*entity, *key);
++    }
++    doc.objects
++        .insert(table.handle, ObjectType::SortEntitiesTable(table));
++}
++
++fn table(doc: &CadDocument) -> &SortEntitiesTable {
++    doc.objects
++        .values()
++        .find_map(|object| match object {
++            ObjectType::SortEntitiesTable(table) => Some(table),
++            _ => None,
++        })
++        .expect("draw-order table")
++}
++
++fn table_mut(doc: &mut CadDocument) -> &mut SortEntitiesTable {
++    doc.objects
++        .values_mut()
++        .find_map(|object| match object {
++            ObjectType::SortEntitiesTable(table) => Some(table),
++            _ => None,
++        })
++        .expect("draw-order table")
++}
++
++fn dxf_roundtrip(doc: &CadDocument) -> CadDocument {
++    let dxf = DxfWriter::new(doc).write_to_vec().unwrap();
++    DxfReader::from_reader(Cursor::new(dxf))
++        .unwrap()
++        .read()
++        .unwrap()
++}
++
++/// Whether `under` is drawn before `over`.
++fn drawn_under(doc: &CadDocument, under: Handle, over: Handle) -> bool {
++    let table = table(doc);
++    table.effective_sort_handle(under).value() < table.effective_sort_handle(over).value()
++}
++
++#[test]
++fn a_key_changed_after_reading_is_written() {
++    for version in [DxfVersion::AC1024, DxfVersion::AC1032] {
++        let (mut doc, first, second) = drawing(version);
++        add_table(&mut doc, &[(first, first), (second, second)]);
++        let mut read = dxf_roundtrip(&doc);
++        assert!(drawn_under(&read, first, second));
++
++        // Swap the two keys: `second` goes under `first`.
++        let table = table_mut(&mut read);
++        table.add_entry(first, second);
++        table.add_entry(second, first);
++        let reread = dxf_roundtrip(&read);
++        assert!(
++            drawn_under(&reread, second, first),
++            "{version:?}: the file still has the order it was read with"
++        );
++    }
++}
++
++#[test]
++fn an_entry_removed_after_reading_is_not_written() {
++    for version in [DxfVersion::AC1024, DxfVersion::AC1032] {
++        let (mut doc, first, second) = drawing(version);
++        // `first` brought to the front; `second` draws by its own handle.
++        add_table(&mut doc, &[(first, Handle::new(0xFFFF))]);
++        let mut read = dxf_roundtrip(&doc);
++        assert!(drawn_under(&read, second, first));
++
++        // Without its entry `first` draws by its own handle again, under
++        // `second`. The writer lists every entity of the block, so the check
++        // is the order, not the absence of the entry.
++        table_mut(&mut read).remove_entry(first);
++        let reread = dxf_roundtrip(&read);
++        assert!(
++            drawn_under(&reread, first, second),
++            "{version:?}: the removed entry is back"
++        );
++    }
++}

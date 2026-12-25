@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:16:52 +0900
+Subject: [PATCH] The current linetype and multiline style of a DWG by name
+
+Both are handles in the header of a DWG. A name set since the drawing was read, or read from a DXF, was not written, and the names of a drawing read from a DWG stayed ByLayer and Standard: a DWG written as DXF lost them.
+---
+ src/io/dwg/dwg_document_builder.rs |  5 +++++
+ src/io/dwg/dwg_writer.rs           | 33 ++++++++++++++++++++++++++++++
+ 2 files changed, 38 insertions(+)
+
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index a812167..b15114a 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -3945,6 +3945,11 @@ impl DwgDocumentBuilder {
+         {
+             document.header.current_dimstyle_name = ds.name.clone();
+         }
++        let mline_style = document.objects.get(&document.header.current_multiline_style_handle);
++        if let Some(crate::objects::ObjectType::MLineStyle(style)) = mline_style {
++            let name = style.name.clone();
++            document.header.multiline_style = name;
++        }
+ 
+         // The dimension text style and linetypes are handles in the DWG header too.
+         if let Some(style) = document
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index 8f49c4e..8f75c7e 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -1877,6 +1877,39 @@ fn prepare_header(
+         }
+     }
+ 
++    // The current linetype and multiline style the same way ($CELTYPE, $CMLSTYLE).
++    if let Some(lt) = document
++        .line_types
++        .iter()
++        .find(|lt| lt.name.eq_ignore_ascii_case(&h.current_linetype_name))
++    {
++        let is_default_name = h.current_linetype_name.eq_ignore_ascii_case("ByLayer");
++        let handle_is_valid_custom = !h.current_linetype_handle.is_null()
++            && document.line_types.iter().any(|t| {
++                t.handle == h.current_linetype_handle && !t.name.eq_ignore_ascii_case("ByLayer")
++            });
++        if !is_default_name || !handle_is_valid_custom {
++            h.current_linetype_handle = lt.handle;
++        }
++    }
++    {
++        let named = |name: &str| {
++            document.objects.values().find_map(|object| match object {
++                crate::objects::ObjectType::MLineStyle(s)
++                    if s.name.eq_ignore_ascii_case(name) && !s.handle.is_null() =>
++                {
++                    Some(s.handle)
++                }
++                _ => None,
++            })
++        };
++        if !h.multiline_style.eq_ignore_ascii_case("Standard") {
++            if let Some(style) = named(&h.multiline_style) {
++                h.current_multiline_style_handle = style;
++            }
++        }
++    }
++
+     // The header reader can produce garbage (multi-byte) handle values
+     // when the bit stream is misaligned.  Unconditionally sync every
+     // "current style" handle so that garbage values are overwritten

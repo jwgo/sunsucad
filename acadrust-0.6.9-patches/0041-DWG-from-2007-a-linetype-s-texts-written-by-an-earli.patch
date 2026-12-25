@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:03:41 +0900
+Subject: [PATCH] DWG from 2007: a linetype's texts written by an earlier
+ version of this library are still found
+
+Those files count the offsets in bytes. Told apart by where the strings begin.
+---
+ .../object_reader/tables.rs                   | 39 +++++++++++++++++--
+ 1 file changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/src/io/dwg/dwg_stream_readers/object_reader/tables.rs b/src/io/dwg/dwg_stream_readers/object_reader/tables.rs
+index 30f4192..4bcb3db 100644
+--- a/src/io/dwg/dwg_stream_readers/object_reader/tables.rs
++++ b/src/io/dwg/dwg_stream_readers/object_reader/tables.rs
+@@ -624,11 +624,11 @@ pub fn read_text_style(reader: &mut DwgMergedReader, version: DwgVersion) -> Tex
+ 
+ /// Extract text from a linetype text area buffer into segments.
+ /// For text-type elements (DWG 0x02 bit), shape_number is a byte offset into
+-/// the text area pointing at a null-terminated string.
++/// the text area pointing at a null-terminated string, counted in characters.
+ ///
+ /// R2004 and earlier: 256-byte area of null-terminated ASCII strings.
+ /// R2007+: 512-byte area of null-terminated UTF-16LE strings (2 bytes/char,
+-/// terminated by a 0x0000 word). shape_number is still a BYTE offset.
++/// terminated by a 0x0000 word).
+ /// The 512-byte size = 256 chars × 2 bytes matches the R2004 256 ASCII chars.
+ /// Per OpenDesign spec §20.4.58.
+ fn extract_text_strings(
+@@ -638,11 +638,11 @@ fn extract_text_strings(
+     decode_legacy: impl Fn(&[u8]) -> String,
+ ) {
+     let cap = area.len();
++    // R2007+ counts the offset in UTF-16 code units, earlier versions in bytes.
++    let unit = if unicode && !offsets_in_bytes(segments, area) { 2 } else { 1 };
+     for seg in segments.iter_mut() {
+         // DWG convention: bit 0x02 = text element (0x04 = shape)
+         if seg.dwg_flags & 0x02 != 0 {
+-            // R2007+ counts the offset in UTF-16 code units, earlier versions in bytes
+-            let unit = if unicode { 2 } else { 1 };
+             let start = (seg.shape_number.max(0) as usize).saturating_mul(unit).min(cap.saturating_sub(1));
+             if unicode {
+                 // UTF-16LE: read 2-byte code units until the [0x00, 0x00] null.
+@@ -670,6 +670,22 @@ fn extract_text_strings(
+     }
+ }
+ 
++/// Whether an R2007+ linetype's text offsets are in bytes, as this library wrote
++/// them before: read so every one of them is where a string begins, and read in
++/// code units one of them is not.
++fn offsets_in_bytes(segments: &[LinetypeSegment], area: &[u8]) -> bool {
++    let begins = |unit: usize| {
++        segments.iter().filter(|s| s.dwg_flags & 0x02 != 0).all(|s| {
++            let at = (s.shape_number.max(0) as usize).saturating_mul(unit);
++            let pair = |i: usize| area.get(i..i + 2);
++            at % 2 == 0
++                && pair(at).is_some_and(|c| c != [0, 0])
++                && (at == 0 || pair(at - 2) == Some(&[0, 0]))
++        })
++    };
++    !begins(2) && begins(1)
++}
++
+ /// Read LTYPE table entry data.
+ pub fn read_linetype(reader: &mut DwgMergedReader, version: DwgVersion) -> LinetypeData {
+     let name = reader.read_variable_text();
+@@ -1712,6 +1728,21 @@ mod tests {
+         assert_eq!(app.name, "ACAD");
+     }
+ 
++    /// A file an earlier version of this library wrote has them in bytes: "GAS" at 0, "LINE" at 8.
++    #[test]
++    fn a_linetype_text_offset_in_bytes_is_told_apart() {
++        let mut area = [0u8; 512];
++        for (at, c) in [(0, b'G'), (2, b'A'), (4, b'S'), (8, b'L'), (10, b'I'), (12, b'N'), (14, b'E')] {
++            area[at] = c;
++        }
++        let seg = |shape_number| LinetypeSegment { length: 0.0, shape_number, offset_x: 0.0, offset_y: 0.0, scale: 1.0, rotation: 0.0, dwg_flags: 2, text: String::new() };
++        for second in [8, 4] {
++            let mut segments = vec![seg(0), seg(second)];
++            extract_text_strings(&mut segments, &area, true, |_| String::new());
++            assert_eq!(segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["GAS", "LINE"], "second at {second}");
++        }
++    }
++
+     /// R2007+ counts a linetype text's offset in UTF-16 code units, as BricsCAD writes it: "/" at 0, "F" at 2 (byte 4).
+     #[test]
+     fn a_linetype_text_offset_is_in_code_units_from_2007() {

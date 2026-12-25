@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:06:01 +0900
+Subject: [PATCH] The classes added to a drawing name the application and no
+ company
+
+The default class table had AutoCAD's descriptions word for word, "Company: Autodesk" among them, for
+WIPEOUT, WIPEOUTVARIABLES and DIMASSOC, and every DWG written had the entry. A class read from a file keeps
+the description it has there.
+---
+ src/classes/mod.rs                  | 43 +++++++++++++++++++++++++----
+ src/io/dxf/reader/section_reader.rs |  8 ++++++
+ 2 files changed, 46 insertions(+), 5 deletions(-)
+
+diff --git a/src/classes/mod.rs b/src/classes/mod.rs
+index 3b2fe20..e9e2151 100644
+--- a/src/classes/mod.rs
++++ b/src/classes/mod.rs
+@@ -183,6 +183,13 @@ impl DxfClassCollection {
+         }
+     }
+ 
++    /// Give the class named `dxf_name` the application description a file has for it.
++    pub(crate) fn set_application(&mut self, dxf_name: &str, application: String) {
++        if let Some(&idx) = self.name_index.get(&dxf_name.to_uppercase()) {
++            self.entries[idx].application_name = application;
++        }
++    }
++
+     /// Append a class verbatim, preserving order and duplicate dxf names.
+     ///
+     /// The DWG classes section is *positional*: a custom object's type code is
+@@ -340,7 +347,9 @@ impl<'a> IntoIterator for &'a DxfClassCollection {
+ /// Build the set of default DXF classes that ACAD registers.
+ ///
+ /// DXF names, proxy flags, and application names match ACAD R2013 (AC1027)
+-/// reference output.
++/// reference output. Of an application's description (`Name|Product Desc: …|Company: …`)
++/// only the name is given: it says which program registered the class in the file, and
++/// here that is not the company it would name. A class read from a file keeps its own.
+ pub(crate) fn default_classes() -> Vec<DxfClass> {
+     // (dxf_name, cpp_class_name, proxy_flags, app_name, is_entity)
+     let defs: &[(&str, &str, u16, &str, bool)] = &[
+@@ -349,7 +358,7 @@ pub(crate) fn default_classes() -> Vec<DxfClass> {
+             "AcDbSubDMesh|Description: ACAD subD mesh", true),
+         ("ACAD_TABLE", "AcDbTable", 1025, "ObjectDBX Classes", true),
+         ("WIPEOUT", "AcDbWipeout", 127,
+-            "WipeOut|ACAD Express Tool|www.autodesk.com", true),
++            "WipeOut", true),
+         ("IMAGE", "AcDbRasterImage", 127, "ISM", true),
+         ("PDFREFERENCE", "AcDbPdfReference", 1, "ObjectDBX Classes", true),
+         ("DWFREFERENCE", "AcDbDwfReference", 1, "ObjectDBX Classes", true),
+@@ -735,13 +744,13 @@ pub(crate) fn default_classes() -> Vec<DxfClass> {
+             "PARTIAL_VIEWING_FILTER",
+             "OdDbPartialViewingFilter",
+             0,
+-            "OdDbPartialViewing|https://www.opendesign.com Teigha(R) Core Db",
++            "OdDbPartialViewing",
+             false,
+         ),
+         ("WIPEOUTVARIABLES", "AcDbWipeoutVariables", 0,
+-            "WipeOut|ACAD Express Tool|www.autodesk.com", false),
++            "WipeOut", false),
+         ("DIMASSOC", "AcDbDimAssoc", 0,
+-            "AcDbDimAssoc|Product Desc:     AcDim ARX App For Dimension|Company:          Autodesk|WEB Address:      www.autodesk.com", false),
++            "AcDbDimAssoc", false),
+         ("TABLECONTENT", "AcDbTableContent", 1025, "ObjectDBX Classes", false),
+         ("TABLETEMPLATE", "AcDbTableTemplate", 1152, "ObjectDBX Classes", false),
+         ("TABLEGEOMETRY", "AcDbTableGeometry", 1025, "ObjectDBX Classes", false),
+@@ -793,6 +802,30 @@ pub(crate) fn default_classes() -> Vec<DxfClass> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_class_added_here_names_no_company() {
++        for class in default_classes() {
++            let app = class.application_name.to_ascii_lowercase();
++            assert!(!app.is_empty(), "{}", class.dxf_name);
++            for word in ["autodesk", "company", "www", "http", "teigha"] {
++                assert!(!app.contains(word), "{}: {}", class.dxf_name, class.application_name);
++            }
++        }
++        // One a file has stays as it is.
++        let mut classes = DxfClassCollection::new();
++        let mut read = DxfClass::new("DIMASSOC", "AcDbDimAssoc");
++        read.application_name = "AcDbDimAssoc|Product Desc: X|Company: Y".into();
++        classes.push_preserving(read);
++        classes.update_defaults();
++        assert_eq!(classes.get_by_name("DIMASSOC").unwrap().application_name, "AcDbDimAssoc|Product Desc: X|Company: Y");
++        // Through a DXF too.
++        let text = "0\nSECTION\n2\nCLASSES\n0\nCLASS\n1\nDIMASSOC\n2\nAcDbDimAssoc\n3\nAcDbDimAssoc|Company: Y\n90\n0\n280\n0\n281\n0\n\
++                    0\nCLASS\n1\nWIPEOUT\n2\nAcDbWipeout\n3\nObjectDBX Classes\n90\n0\n280\n0\n281\n1\n0\nENDSEC\n0\nEOF\n";
++        let doc = crate::DxfReader::from_reader(std::io::Cursor::new(text.as_bytes())).unwrap().read().unwrap();
++        let app = |name: &str| doc.classes.get_by_name(name).unwrap().application_name.clone();
++        assert_eq!((app("DIMASSOC").as_str(), app("WIPEOUT").as_str()), ("AcDbDimAssoc|Company: Y", "WipeOut"));
++    }
++
+     #[test]
+     fn test_dxf_class_creation() {
+         let class = DxfClass::new("MLEADERSTYLE", "AcDbMLeaderStyle");
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index 640ed79..515959b 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -3561,7 +3561,15 @@ impl<'a> SectionReader<'a> {
+                 }
+                 file_classes.push(class.dxf_name.clone());
+                 if !class.dxf_name.is_empty() {
++                    // A description of the application (`Name|Product Desc: …`) is the
++                    // file's; a default of the same name gives only the name.
++                    let described = class.application_name.contains('|').then(|| {
++                        (class.dxf_name.clone(), class.application_name.clone())
++                    });
+                     document.classes.add_or_update(class);
++                    if let Some((name, application)) = described {
++                        document.classes.set_application(&name, application);
++                    }
+                 }
+             }
+         }

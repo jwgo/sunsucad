@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:00:02 +0900
+Subject: [PATCH] Escapes are looked for only in text with a backslash
+
+Reading a DXF asked every value twice for \U+ and \M+, a tenth of the time a DWG save took.
+---
+ src/io/dxf/code_page.rs | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/io/dxf/code_page.rs b/src/io/dxf/code_page.rs
+index 5b41f7a..d0e0b02 100644
+--- a/src/io/dxf/code_page.rs
++++ b/src/io/dxf/code_page.rs
+@@ -650,11 +650,15 @@ pub fn decode_mif_escapes(text: &str) -> String {
+ }
+ 
+ pub fn has_legacy_escape(text: &str) -> bool {
+-    text.contains("\\U+") || text.contains("\\M+")
++    // Hardly any value has a backslash, and looking for one is far cheaper than for the escapes.
++    text.as_bytes().contains(&b'\\') && (text.contains("\\U+") || text.contains("\\M+"))
+ }
+ 
+ /// Decode both legacy ACAD escape formats found in pre-Unicode strings.
+ pub fn decode_legacy_escapes(text: &str) -> String {
++    if !has_legacy_escape(text) {
++        return text.to_string();
++    }
+     decode_cif_escapes(&decode_mif_escapes(text))
+ }
+ 

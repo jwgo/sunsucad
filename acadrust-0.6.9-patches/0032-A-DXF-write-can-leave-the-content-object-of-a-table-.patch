@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:16:52 +0900
+Subject: [PATCH] A DXF write can leave the content object of a table as it was
+ read
+
+DxfWriter::keep_table_contents. A table of a 2007 DWG has the older layout; the checksum of each cell, custom data, the style of the contents and where they sit are in the TABLECONTENT and TABLEGEOMETRY beside it, and were made again from the table without any of it.
+---
+ .../dwg_stream_writers/object_writer/entities.rs | 16 ++++++++++++----
+ src/io/dxf/writer/mod.rs                         | 16 +++++++++++++++-
+ src/objects/table_entity_roundtrip.rs            | 11 +++++++++--
+ 3 files changed, 36 insertions(+), 7 deletions(-)
+
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index f4f0824..1ce61eb 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -3699,8 +3699,10 @@ impl<'a> DwgObjectWriter<'a> {
+         }
+         self.writer.write_bit_long(e.rows.len() as i32);
+         // Rows read from DXF name no cell style; the binary format names the
+-        // title, header and data rows (1, 2, 3).
+-        let unnamed = e.rows.iter().all(|row| row.style_id == 0);
++        // title, header and data rows (1, 2, 3). Before R2010 this is the
++        // object beside a table, which says what it said.
++        let unnamed =
++            self.version.r2010_plus() && e.rows.iter().all(|row| row.style_id == 0);
+         let legacy = e.legacy_style_override.clone().unwrap_or_default();
+         let title = !legacy.title_suppressed.unwrap_or(false);
+         let header = !legacy.header_suppressed.unwrap_or(false);
+@@ -3862,7 +3864,10 @@ impl<'a> DwgObjectWriter<'a> {
+         }
+         if self.version.r2007_plus() {
+             self.writer.write_bit_long(cell.flag);
+-            let empty = CellValue::new();
++            // A cell that holds nothing (one under a merged cell) says that it
++            // has no value (7), not that its value is 0.
++            let mut empty = CellValue::new();
++            empty.flags = 7;
+             let value = cell
+                 .contents
+                 .iter()
+@@ -6272,7 +6277,10 @@ mod tests {
+         r.writer.write_bit_double(0.0); // rotation
+         r.writer.write_bit(false); // no style
+         r.writer.write_bit_long(0); // flag
+-        r.write_table_cad_value(&crate::entities::table::CellValue::new());
++        // It says that it has no value (7), as in AutoCAD's files.
++        let mut nothing = crate::entities::table::CellValue::new();
++        nothing.flags = 7;
++        r.write_table_cad_value(&nothing);
+         assert_eq!(
+             cell_main_stream(DxfVersion::AC1021, &TableCell::new()),
+             r.writer.main().to_bytes_snapshot()
+diff --git a/src/io/dxf/writer/mod.rs b/src/io/dxf/writer/mod.rs
+index 344d053..5f590b5 100644
+--- a/src/io/dxf/writer/mod.rs
++++ b/src/io/dxf/writer/mod.rs
+@@ -177,6 +177,8 @@ pub struct DxfWriter<'a> {
+     version: Option<crate::types::DxfVersion>,
+     /// See [`DxfWriter::keep_proxy_filer_streams`].
+     keep_proxy_filer_streams: bool,
++    /// See [`DxfWriter::keep_table_contents`].
++    keep_table_contents: bool,
+ }
+ 
+ impl<'a> DxfWriter<'a> {
+@@ -187,6 +189,7 @@ impl<'a> DxfWriter<'a> {
+             binary: false,
+             version: None,
+             keep_proxy_filer_streams: false,
++            keep_table_contents: false,
+         }
+     }
+ 
+@@ -197,9 +200,20 @@ impl<'a> DxfWriter<'a> {
+             binary: true,
+             version: None,
+             keep_proxy_filer_streams: false,
++            keep_table_contents: false,
+         }
+     }
+ 
++    /// Write the content object a table came with (`TABLECONTENT`, with its `TABLEGEOMETRY`) as it was
++    /// read. By default both are made again from the table, for the changes made to it since. A table
++    /// of a 2007 DWG has the older layout, and what that cannot say (the checksum of each cell, the
++    /// style of its contents, where they sit) is in that object alone: a converter that changes
++    /// nothing keeps it so.
++    pub fn keep_table_contents(mut self, keep: bool) -> Self {
++        self.keep_table_contents = keep;
++        self
++    }
++
+     /// Write the document as `version` instead of its own version.
+     ///
+     /// Requesting [`DxfVersion::AC1009`](crate::types::DxfVersion::AC1009)
+@@ -357,7 +371,7 @@ impl<'a> DxfWriter<'a> {
+         crate::objects::prepare_table_style_cell_maps(&mut prepared);
+         crate::objects::prepare_table_style_templates(&mut prepared, true);
+         if output_version >= crate::types::DxfVersion::AC1021 {
+-            crate::objects::prepare_table_entity_roundtrip(&mut prepared);
++            crate::objects::prepare_table_entity_roundtrip(&mut prepared, self.keep_table_contents);
+         }
+         crate::objects::prepare_table_recompose_data(&mut prepared);
+         // Before R2018 a multiline attribute is written the way AutoCAD
+diff --git a/src/objects/table_entity_roundtrip.rs b/src/objects/table_entity_roundtrip.rs
+index ca33457..9ee13b9 100644
+--- a/src/objects/table_entity_roundtrip.rs
++++ b/src/objects/table_entity_roundtrip.rs
+@@ -462,8 +462,15 @@ fn merge_contents(table: &mut Table, content: &Table) {
+ /// Before a DXF write: every table record gets its content object and its
+ /// geometry object (where each cell's content sits), written from the
+ /// table as it is now (objects read from a file are brought up to date with
+-/// edits made since).
+-pub(crate) fn prepare_table_entity_roundtrip(document: &mut std::borrow::Cow<'_, CadDocument>) {
++/// edits made since, or left as they were read with `keep`).
++pub(crate) fn prepare_table_entity_roundtrip(
++    document: &mut std::borrow::Cow<'_, CadDocument>,
++    keep: bool,
++) {
++    // A table that came without one stays so: a copy made here would be the first the file has.
++    if keep {
++        return;
++    }
+     let tables = table_handles(document);
+     if tables.is_empty() {
+         return;

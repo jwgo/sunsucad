@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hakan Seven <hakanseven8125@gmail.com>
+Date: Fri, 25 Dec 2026 13:03:08 +0900
+Subject: [PATCH] LIGHT: the photometric data is read and written from R2007 on
+ only
+
+A light saved down to a version before 2007 ends at its shadow's softness even when the drawing's
+LIGHTINGUNITS is 2: the reader asked for more and refused the whole file.
+
+Ported from acadrust 4733d712 (#1611).
+---
+ src/io/dwg/dwg_document_builder.rs            | 16 +++++++----
+ .../object_writer/entities.rs                 | 19 ++++++++++++-
+ tests/light_photometric_versions.rs           | 28 +++++++++++++++++++
+ 3 files changed, 56 insertions(+), 7 deletions(-)
+ create mode 100644 tests/light_photometric_versions.rs
+
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index b15114a..5478632 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -2370,12 +2370,16 @@ impl DwgDocumentBuilder {
+             }
+             variable_entries.extend(entries.into_iter().map(|entry| (entry.name, entry.handle)));
+         }
+-        let photometric_lighting = variable_entries.iter().any(|(name, handle)| {
+-            name.eq_ignore_ascii_case("LIGHTINGUNITS")
+-                && variable_values
+-                    .get(handle)
+-                    .is_some_and(|value| value.trim() == "2")
+-        });
++        // The tail exists from R2007 only: a light saved down to an older
++        // version (an R14 file from a newer release) ends at the shadow
++        // map softness even when LIGHTINGUNITS is 2.
++        let photometric_lighting = document.version >= crate::types::DxfVersion::AC1021
++            && variable_entries.iter().any(|(name, handle)| {
++                name.eq_ignore_ascii_case("LIGHTINGUNITS")
++                    && variable_values
++                        .get(handle)
++                        .is_some_and(|value| value.trim() == "2")
++            });
+         document.reserve_loaded_entities(pass2_records.len());
+         // Pass 2 also contains graphical entities. Reserve non-entity storage
+         // from decoded object batches below, rather than from all record handles.
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index 1ce61eb..ebc74cf 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -4346,7 +4346,9 @@ impl<'a> DwgObjectWriter<'a> {
+         self.writer.write_bit_long(e.shadow_type);
+         self.writer.write_bit_short(e.shadow_map_size);
+         self.writer.write_byte(e.shadow_map_softness);
+-        if e.photometric_mode {
++        // Same rule as the reader: the tail follows the drawing's
++        // LIGHTINGUNITS on R2007+, not the flag carried by the entity.
++        if self.version.r2007_plus() && photometric_lighting_units(self.document) {
+             self.writer.write_bit(e.photometric_data.is_some());
+             if let Some(data) = &e.photometric_data {
+                 self.writer.write_bit(data.has_web_file);
+@@ -6729,3 +6731,18 @@ mod proxy_entity_layout_tests {
+         assert_data(&mut record, version);
+     }
+ }
++
++/// True when the drawing's LIGHTINGUNITS dictionary variable is 2
++/// (photometric), which puts the IES tail on every LIGHT record.
++fn photometric_lighting_units(document: &crate::document::CadDocument) -> bool {
++    document.objects.values().any(|o| match o {
++        crate::objects::ObjectType::Dictionary(d) => d.entries.iter().any(|(k, h)| {
++            k.eq_ignore_ascii_case("LIGHTINGUNITS")
++                && matches!(
++                    document.objects.get(h),
++                    Some(crate::objects::ObjectType::DictionaryVariable(v)) if v.value.trim() == "2"
++                )
++        }),
++        _ => false,
++    })
++}
+diff --git a/tests/light_photometric_versions.rs b/tests/light_photometric_versions.rs
+new file mode 100644
+index 0000000..ba12d67
+--- /dev/null
++++ b/tests/light_photometric_versions.rs
+@@ -0,0 +1,28 @@
++//! A light's photometric data follows the drawing's LIGHTINGUNITS from R2007 on. Before it there
++//! is none, and a file that says LIGHTINGUNITS 2 (a drawing saved down) could not be read at all.
++
++use acadrust::entities::{EntityType, Light};
++use acadrust::types::{DxfVersion, Vector3};
++use acadrust::{CadDocument, DwgReader, DwgWriter};
++use std::io::Cursor;
++
++#[test]
++fn a_drawing_with_a_light_and_photometric_units_opens_in_every_version() {
++    for version in [DxfVersion::AC1014, DxfVersion::AC1015, DxfVersion::AC1018, DxfVersion::AC1021, DxfVersion::AC1024, DxfVersion::AC1027, DxfVersion::AC1032] {
++        // The entity's own flag does not decide: a light read from DXF, or made, has it off.
++        for photometric in [false, true] {
++            let mut doc = CadDocument::with_version(version);
++            assert!(doc.set_drawing_variable("LIGHTINGUNITS", "2"));
++            let mut light = Light::new();
++            light.name = "Point".into();
++            light.position = Vector3::new(1.0, 2.0, 3.0);
++            light.shadow_map_softness = 1;
++            light.photometric_mode = photometric;
++            doc.add_entity(EntityType::Light(Box::new(light))).unwrap();
++            let dwg = DwgWriter::write_to_vec(&doc).unwrap();
++            let back = DwgReader::from_stream(Cursor::new(dwg)).read().unwrap_or_else(|e| panic!("{version:?}, {photometric}: {e}"));
++            let read: Vec<Vector3> = back.entities().filter_map(|e| if let EntityType::Light(l) = e { Some(l.position) } else { None }).collect();
++            assert_eq!(read, [Vector3::new(1.0, 2.0, 3.0)], "{version:?}, {photometric}");
++        }
++    }
++}

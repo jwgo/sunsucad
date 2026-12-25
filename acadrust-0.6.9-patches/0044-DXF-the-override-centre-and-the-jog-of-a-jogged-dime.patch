@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adrian Savu <adrian.alex.savu@gmail.com>
+Date: Fri, 25 Dec 2026 13:03:23 +0900
+Subject: [PATCH] DXF: the override centre and the jog of a jogged dimension
+ are groups 13 and 14, not the reverse
+
+Ported from acadrust 4871e9d5 (#1116).
+---
+ src/io/dxf/reader/section_reader.rs  |  4 +-
+ src/io/dxf/writer/section_writer.rs  |  4 +-
+ tests/dxf_jogged_dimension_points.rs | 99 ++++++++++++++++++++++++++++
+ 3 files changed, 103 insertions(+), 4 deletions(-)
+ create mode 100644 tests/dxf_jogged_dimension_points.rs
+
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index c7be304..640ed79 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -15566,8 +15566,8 @@ impl<'a> SectionReader<'a> {
+             let mut dim = DimensionLargeRadial::default();
+             dim.base = base;
+             dim.definition_point = dim.base.definition_point;
+-            dim.jog_point = first.get_point().unwrap_or(Vector3::ZERO);
+-            dim.override_center = second.get_point().unwrap_or(Vector3::ZERO);
++            dim.override_center = first.get_point().unwrap_or(Vector3::ZERO);
++            dim.jog_point = second.get_point().unwrap_or(Vector3::ZERO);
+             dim.chord_point = third.get_point().unwrap_or(Vector3::ZERO);
+             dim.jog_angle = first_value;
+             Ok(Some(Dimension::LargeRadial(dim)))
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index 716753f..d250c57 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -5274,8 +5274,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         self.writer.write_entity_type("LARGE_RADIAL_DIMENSION")?;
+         self.write_dimension_base(&dim.base, dim.definition_point, 4, owner)?;
+         self.writer.write_subclass("AcDbRadialDimensionLarge")?;
+-        self.writer.write_point3d(13, dim.jog_point)?;
+-        self.writer.write_point3d(14, dim.override_center)?;
++        self.writer.write_point3d(13, dim.override_center)?;
++        self.writer.write_point3d(14, dim.jog_point)?;
+         self.writer.write_point3d(15, dim.chord_point)?;
+         self.writer.write_double(40, dim.jog_angle)?;
+         Ok(())
+diff --git a/tests/dxf_jogged_dimension_points.rs b/tests/dxf_jogged_dimension_points.rs
+new file mode 100644
+index 0000000..ef516e7
+--- /dev/null
++++ b/tests/dxf_jogged_dimension_points.rs
+@@ -0,0 +1,99 @@
++//! AutoCAD's DXF of a jogged (large radial) dimension: group 13 is the
++//! override centre, group 14 the jog point.
++
++use acadrust::entities::{Dimension, DimensionLargeRadial, EntityType};
++use acadrust::types::{DxfVersion, Vector3};
++use acadrust::{CadDocument, DxfReader, DxfWriter};
++use std::io::Cursor;
++
++fn jogged() -> DimensionLargeRadial {
++    let mut jogged = DimensionLargeRadial::default();
++    jogged.override_center = Vector3::new(1.0, 2.0, 0.0);
++    jogged.jog_point = Vector3::new(3.0, 4.0, 0.0);
++    jogged.chord_point = Vector3::new(10.0, 0.0, 0.0);
++    jogged
++}
++
++fn text_of(bytes: &[u8]) -> Vec<String> {
++    String::from_utf8_lossy(bytes)
++        .lines()
++        .map(|l| l.trim().to_string())
++        .collect()
++}
++
++fn marker(lines: &[String]) -> usize {
++    (0..lines.len() - 1)
++        .step_by(2)
++        .find(|&i| lines[i] == "100" && lines[i + 1] == "AcDbRadialDimensionLarge")
++        .expect("AcDbRadialDimensionLarge marker")
++}
++
++#[test]
++fn writer_puts_override_centre_in_13_and_jog_point_in_14() {
++    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
++    doc.add_entity(EntityType::Dimension(Box::new(Dimension::LargeRadial(
++        jogged(),
++    ))))
++    .unwrap();
++    let lines = text_of(&DxfWriter::new(&doc).write_to_vec().unwrap());
++    let at = marker(&lines);
++    let value = |code: &str| -> f64 {
++        let i = (at..lines.len() - 1)
++            .step_by(2)
++            .find(|&i| lines[i] == code)
++            .unwrap();
++        lines[i + 1].parse().unwrap()
++    };
++    assert_eq!(
++        (value("13"), value("23")),
++        (1.0, 2.0),
++        "13 is the override centre"
++    );
++    assert_eq!(
++        (value("14"), value("24")),
++        (3.0, 4.0),
++        "14 is the jog point"
++    );
++}
++
++#[test]
++fn reader_takes_13_as_override_centre_and_14_as_jog_point() {
++    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
++    let handle = doc
++        .add_entity(EntityType::Dimension(Box::new(Dimension::LargeRadial(
++            jogged(),
++        ))))
++        .unwrap();
++    let mut lines = text_of(&DxfWriter::new(&doc).write_to_vec().unwrap());
++    // AutoCAD's own values: 13 = (1, 2, 0), 14 = (3, 4, 0)
++    let at = marker(&lines);
++    for (code, value) in [
++        ("13", "1"),
++        ("23", "2"),
++        ("33", "0"),
++        ("14", "3"),
++        ("24", "4"),
++        ("34", "0"),
++    ] {
++        let i = (at..lines.len() - 1)
++            .step_by(2)
++            .find(|&i| lines[i] == code)
++            .unwrap();
++        lines[i + 1] = value.to_string();
++    }
++    let bytes = format!("{}\r\n", lines.join("\r\n")).into_bytes();
++    let back = DxfReader::from_reader(Cursor::new(bytes))
++        .unwrap()
++        .read()
++        .unwrap();
++    match back.get_entity(handle) {
++        Some(EntityType::Dimension(d)) => match d.as_ref() {
++            Dimension::LargeRadial(l) => {
++                assert_eq!(l.override_center, Vector3::new(1.0, 2.0, 0.0));
++                assert_eq!(l.jog_point, Vector3::new(3.0, 4.0, 0.0));
++            }
++            other => panic!("not jogged: {other:?}"),
++        },
++        other => panic!("dimension lost: {other:?}"),
++    }
++}

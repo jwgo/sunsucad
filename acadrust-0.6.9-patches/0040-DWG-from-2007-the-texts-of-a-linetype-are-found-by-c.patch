@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pmashford <170605433+pmashford@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:03:23 +0900
+Subject: [PATCH] DWG from 2007: the texts of a linetype are found by
+ characters, not bytes
+
+A linetype with two texts (GAS LINE in two parts) lost the second.
+
+Ported from acadrust 607c09b0 (#1818).
+---
+ .../object_reader/tables.rs                   | 16 +++++++-
+ .../dwg_stream_writers/object_writer/mod.rs   |  3 +-
+ tests/dwg_linetype_text_offset.rs             | 38 +++++++++++++++++++
+ 3 files changed, 55 insertions(+), 2 deletions(-)
+ create mode 100644 tests/dwg_linetype_text_offset.rs
+
+diff --git a/src/io/dwg/dwg_stream_readers/object_reader/tables.rs b/src/io/dwg/dwg_stream_readers/object_reader/tables.rs
+index aa8a05c..30f4192 100644
+--- a/src/io/dwg/dwg_stream_readers/object_reader/tables.rs
++++ b/src/io/dwg/dwg_stream_readers/object_reader/tables.rs
+@@ -641,7 +641,9 @@ fn extract_text_strings(
+     for seg in segments.iter_mut() {
+         // DWG convention: bit 0x02 = text element (0x04 = shape)
+         if seg.dwg_flags & 0x02 != 0 {
+-            let start = (seg.shape_number as usize).min(cap.saturating_sub(1));
++            // R2007+ counts the offset in UTF-16 code units, earlier versions in bytes
++            let unit = if unicode { 2 } else { 1 };
++            let start = (seg.shape_number.max(0) as usize).saturating_mul(unit).min(cap.saturating_sub(1));
+             if unicode {
+                 // UTF-16LE: read 2-byte code units until the [0x00, 0x00] null.
+                 let mut code_units: Vec<u16> = Vec::new();
+@@ -1709,4 +1711,16 @@ mod tests {
+         let app = read_appid(&mut reader, dwg);
+         assert_eq!(app.name, "ACAD");
+     }
++
++    /// R2007+ counts a linetype text's offset in UTF-16 code units, as BricsCAD writes it: "/" at 0, "F" at 2 (byte 4).
++    #[test]
++    fn a_linetype_text_offset_is_in_code_units_from_2007() {
++        let mut area = [0u8; 512];
++        area[0] = b'/';
++        area[4] = b'F';
++        let seg = |shape_number| LinetypeSegment { length: 0.0, shape_number, offset_x: 0.0, offset_y: 0.0, scale: 1.0, rotation: 0.0, dwg_flags: 2, text: String::new() };
++        let mut segments = vec![seg(0), seg(2)];
++        extract_text_strings(&mut segments, &area, true, |_| String::new());
++        assert_eq!(segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["/", "F"]);
++    }
+ }
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/mod.rs b/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
+index ffcff47..a6c13a5 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
+@@ -1198,7 +1198,8 @@ impl<'a> DwgObjectWriter<'a> {
+                     };
+                     let terminator_len = if unicode_text { 2 } else { 1 };
+                     if text_cursor + bytes.len() + terminator_len <= area.len() {
+-                        shape_number = text_cursor as i16;
++                        // R2007+ counts the offset in UTF-16 code units, earlier versions in bytes
++                        shape_number = (if unicode_text { text_cursor / 2 } else { text_cursor }) as i16;
+                         area[text_cursor..text_cursor + bytes.len()].copy_from_slice(&bytes);
+                         text_cursor += bytes.len() + terminator_len;
+                     } else {
+diff --git a/tests/dwg_linetype_text_offset.rs b/tests/dwg_linetype_text_offset.rs
+new file mode 100644
+index 0000000..a13947d
+--- /dev/null
++++ b/tests/dwg_linetype_text_offset.rs
+@@ -0,0 +1,38 @@
++//! The text of a complex linetype comes back from a DWG write and read as it went in, in every version that stores it as UTF-16.
++
++use acadrust::io::dwg::{DwgReader, DwgWriter};
++use acadrust::tables::{LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement};
++use acadrust::types::DxfVersion;
++use acadrust::{CadDocument, TableEntry};
++
++const VERSIONS: [DxfVersion; 3] = [DxfVersion::AC1024, DxfVersion::AC1027, DxfVersion::AC1032];
++
++fn round_trip(doc: &CadDocument) -> CadDocument {
++    let bytes = DwgWriter::write_to_vec(doc).unwrap();
++    DwgReader::from_stream(std::io::Cursor::new(bytes)).read().unwrap()
++}
++
++fn text_linetype() -> LineType {
++    let mut lt = LineType::new("FENCE_TEST");
++    lt.add_element(LineTypeElement::dash(10.0));
++    for (length, text) in [(-2.0, "/"), (-2.0, "F")] {
++        let mut data = LineTypeComplexData::default();
++        data.content = LineTypeComplexContent::Text { text: text.into() };
++        lt.add_element(LineTypeElement { length, complex: Some(data) });
++    }
++    lt
++}
++
++#[test]
++fn linetype_text_survives_a_write_and_read() {
++    for version in VERSIONS {
++        let mut doc = CadDocument::with_version(version);
++        let mut lt = text_linetype();
++        lt.handle = doc.allocate_handle();
++        doc.line_types.add(lt).unwrap();
++        let back = round_trip(&doc);
++        let lt = back.line_types.get("FENCE_TEST").unwrap();
++        let texts: Vec<_> = lt.elements.iter().filter_map(|e| e.complex.as_ref().and_then(|c| c.text()).map(str::to_string)).collect();
++        assert_eq!(texts, ["/", "F"], "{version:?}");
++    }
++}

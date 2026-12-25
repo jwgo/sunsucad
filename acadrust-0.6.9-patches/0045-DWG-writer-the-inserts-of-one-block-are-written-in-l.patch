@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hakan Seven <hakanseven8125@gmail.com>
+Date: Fri, 25 Dec 2026 13:03:08 +0900
+Subject: [PATCH] DWG writer: the inserts of one block are written in linear
+ time
+
+Ported from acadrust 58d4c546 (#1782).
+---
+ src/io/dwg/dwg_stream_writers/object_writer/mod.rs | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/mod.rs b/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
+index a6c13a5..53670d6 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
+@@ -358,8 +358,13 @@ impl<'a> DwgObjectWriter<'a> {
+             .copied()
+             .filter(|h| self.live_handles.contains(&h.value()))
+             .collect();
++        // The stored entries stay as they are (a repeat included); an insert
++        // found in the drawing is added once. A set beside the list keeps the
++        // check linear: a search of the list made the inserts of one block
++        // quadratic to write.
++        let mut listed: HashSet<Handle> = out.iter().copied().collect();
+         for h in self.block_users.get(&record.handle).into_iter().flatten() {
+-            if !out.contains(h) {
++            if listed.insert(*h) {
+                 out.push(*h);
+             }
+         }
