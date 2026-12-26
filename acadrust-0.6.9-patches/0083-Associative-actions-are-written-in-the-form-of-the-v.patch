@@ -1,0 +1,620 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adrian Savu <adrian.alex.savu@gmail.com>
+Date: Sat, 26 Dec 2026 17:53:33 +0900
+Subject: [PATCH] Associative actions are written in the form of the version
+
+Before 2013 an action's body holds and owns its parameters and values, from then on the action does. Only an array's was
+converted: an associative dimension of example_2018.dwg saved as 2010 had an action of version 2, AutoCAD's own has 1, and AutoCAD
+refuses such a file with the action of a surface or a centre mark.
+
+Ported from acadrust 714381b9 (#1847).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ .../object_writer/associative.rs              |  99 +-------
+ src/io/dxf/writer/section_writer.rs           |   5 +-
+ .../dxf/writer/section_writer/associative.rs  |   9 +-
+ src/objects/associative.rs                    | 228 ++++++++++++++++++
+ tests/assoc_action_older_version.rs           | 154 ++++++++++++
+ tests/r2010_inline_constraint_fixture.rs      |   6 +-
+ 6 files changed, 407 insertions(+), 94 deletions(-)
+ create mode 100644 tests/assoc_action_older_version.rs
+
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/associative.rs b/src/io/dwg/dwg_stream_writers/object_writer/associative.rs
+index 333d793..e6d9821 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/associative.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/associative.rs
+@@ -4,7 +4,7 @@ use crate::types::Handle;
+ 
+ use super::DwgObjectWriter;
+ 
+-impl<'a> DwgObjectWriter<'a> {
++impl DwgObjectWriter<'_> {
+     fn write_assoc_handle(&mut self, kind: DwgReferenceType, value: Handle) {
+         self.writer.write_handle(kind, value.value());
+     }
+@@ -259,90 +259,9 @@ impl<'a> DwgObjectWriter<'a> {
+         }
+     }
+ 
+-    /// The parameter section of the array body `body`, when it is one.
+-    fn array_parameters_of(&self, body: Handle) -> Option<&'a AssocParamBasedActionBody> {
+-        let document = self.document;
+-        match document.objects.get(&body)? {
+-            ObjectType::Associative(object) => match &object.data {
+-                AssociativeData::ArrayActionBody(value) => Some(&value.parameter_body),
+-                AssociativeData::ArrayModifyActionBody(value) => Some(&value.body.parameter_body),
+-                _ => None,
+-            },
+-            _ => None,
+-        }
+-    }
+-
+-    /// The action `owner` of an array body.
+-    fn array_action_of(&self, owner: Handle) -> Option<&'a AssocAction> {
+-        let document = self.document;
+-        match document.objects.get(&owner)? {
+-            ObjectType::Associative(AssociativeObject {
+-                data: AssociativeData::Action(action),
+-                ..
+-            }) => Some(action),
+-            _ => None,
+-        }
+-    }
+-
+-    /// An array's action. Before R2013 an array action is class version 1
+-    /// and its value parameters and owned action parameters live in the
+-    /// body's parameter section; R2013 moved them onto the action (class
+-    /// version 2). An action authored in one layout is written in the
+-    /// target version's (the body side is in `write_assoc_array_body`).
+-    fn write_assoc_array_action(&mut self, value: &AssocAction) {
+-        let r2013 = self.version.r2013_plus(self.dxf_version);
+-        match self.array_parameters_of(value.action_body) {
+-            Some(_) if !r2013 && value.class_version > 1 => {
+-                self.write_assoc_action(&AssocAction {
+-                    class_version: 1,
+-                    owned_parameters: Vec::new(),
+-                    values: Vec::new(),
+-                    ..value.clone()
+-                })
+-            }
+-            Some(body)
+-                if r2013
+-                    && value.class_version < 2
+-                    && !(body.values.is_empty() && body.dependencies.is_empty()) =>
+-            {
+-                self.write_assoc_action(&AssocAction {
+-                    class_version: 2,
+-                    owned_parameters: body.dependencies.clone(),
+-                    values: body.values.clone(),
+-                    ..value.clone()
+-                })
+-            }
+-            _ => self.write_assoc_action(value),
+-        }
+-    }
+-
+-    fn write_assoc_array_body(&mut self, value: &AssocArrayActionBody, owner: Handle) {
+-        let r2013 = self.version.r2013_plus(self.dxf_version);
+-        let action = self.array_action_of(owner);
+-        match action {
+-            // Before R2013: the action's parameters, in the body (version 1).
+-            Some(action) if !r2013 && action.class_version > 1 => {
+-                self.write_assoc_action_body(&AssocActionBody {
+-                    version: value.action_body.version.min(1),
+-                });
+-                self.write_assoc_parameter_body(&AssocParamBasedActionBody {
+-                    dependencies: action.owned_parameters.clone(),
+-                    values: action.values.clone(),
+-                    ..value.parameter_body.clone()
+-                });
+-            }
+-            // From R2013 the body is version 2 and its parameters are on the
+-            // action (`write_assoc_array_action`); the section is not written.
+-            Some(action) if r2013 && action.class_version < 2 => {
+-                self.write_assoc_action_body(&AssocActionBody {
+-                    version: value.action_body.version.max(2),
+-                });
+-            }
+-            _ => {
+-                self.write_assoc_action_body(&value.action_body);
+-                self.write_assoc_parameter_body(&value.parameter_body);
+-            }
+-        }
++    fn write_assoc_array_body(&mut self, value: &AssocArrayActionBody) {
++        self.write_assoc_action_body(&value.action_body);
++        self.write_assoc_parameter_body(&value.parameter_body);
+         self.writer.write_bit_long(value.version);
+         self.writer.write_variable_text(&value.parameter_block);
+         self.writer.write_bit_long(value.item_list_version);
+@@ -839,6 +758,8 @@ impl<'a> DwgObjectWriter<'a> {
+     }
+ 
+     pub(super) fn write_associative_object(&mut self, object: &AssociativeObject) {
++        let r2013 = self.version.r2013_plus(self.dxf_version);
++        let object = &*object.for_version(self.document, r2013);
+         let canonical = associative_canonical_name(&object.dxf_name);
+         let prefixed = format!("ACDB{canonical}");
+         let type_code = self
+@@ -895,7 +816,7 @@ impl<'a> DwgObjectWriter<'a> {
+                 self.writer.write_bit(subent.dependent_on_compound_object);
+             }
+             AssociativeData::SurfaceActionBody(value) => self.write_assoc_surface(value),
+-            AssociativeData::Action(value) => self.write_assoc_array_action(value),
++            AssociativeData::Action(value) => self.write_assoc_action(value),
+             AssociativeData::Network(value) => {
+                 self.write_assoc_action(&value.action);
+                 self.writer.write_bit_short(value.network_version);
+@@ -1087,11 +1008,9 @@ impl<'a> DwgObjectWriter<'a> {
+                 }
+             }
+             AssociativeData::ArrayParameters(value) => self.write_assoc_array_parameters(value),
+-            AssociativeData::ArrayActionBody(value) => {
+-                self.write_assoc_array_body(value, object.owner)
+-            }
++            AssociativeData::ArrayActionBody(value) => self.write_assoc_array_body(value),
+             AssociativeData::ArrayModifyActionBody(value) => {
+-                self.write_assoc_array_body(&value.body, object.owner);
++                self.write_assoc_array_body(&value.body);
+                 self.writer.write_bit_short(value.status);
+                 self.writer
+                     .write_bit_long(value.item_locations.len() as i32);
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index 9410832..fea59a2 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -6620,7 +6620,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+                     self.write_block_visibility_parameter(obj)?
+                 }
+                 ObjectType::DynamicBlock(obj) => self.write_dynamic_block_object_dxf(obj)?,
+-                ObjectType::Associative(obj) => self.write_associative_object_dxf(obj)?,
++                ObjectType::Associative(obj) => {
++                    let r2013 = self.dxf_version >= DxfVersion::AC1027;
++                    self.write_associative_object_dxf(&obj.for_version(document, r2013))?
++                }
+                 ObjectType::ClassObject(obj) => self.write_class_object_dxf(obj)?,
+                 ObjectType::DataObject(obj) => self.write_data_object_dxf(obj)?,
+                 ObjectType::Field(obj) => self.write_field_object_dxf(obj)?,
+diff --git a/src/io/dxf/writer/section_writer/associative.rs b/src/io/dxf/writer/section_writer/associative.rs
+index 6cfe544..0efe465 100644
+--- a/src/io/dxf/writer/section_writer/associative.rs
++++ b/src/io/dxf/writer/section_writer/associative.rs
+@@ -460,8 +460,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+ 
+     fn write_assoc_action_param(&mut self, value: &AssocActionParam) -> Result<()> {
+         self.writer.write_subclass("AcDbAssocActionParam")?;
+-        self.writer.write_i16(90, value.is_r2013)?;
+-        if self.dxf_version >= crate::types::DxfVersion::AC1027 {
++        let r2013 = self.dxf_version >= crate::types::DxfVersion::AC1027;
++        self.writer
++            .write_i16(90, if r2013 { value.is_r2013.max(1) } else { 0 })?;
++        if r2013 {
+             self.writer.write_i32(90, value.version)?;
+         }
+         self.writer.write_string(1, &value.name)?;
+@@ -474,6 +476,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+     }
+ 
+     fn write_assoc_parameter_body(&mut self, value: &AssocParamBasedActionBody) -> Result<()> {
++        if self.dxf_version >= crate::types::DxfVersion::AC1027 {
++            return Ok(());
++        }
+         if value.version == 0
+             && value.minor == 0
+             && value.dependencies.is_empty()
+diff --git a/src/objects/associative.rs b/src/objects/associative.rs
+index f83f8bd..54e405f 100644
+--- a/src/objects/associative.rs
++++ b/src/objects/associative.rs
+@@ -740,6 +740,234 @@ pub struct AssocAction {
+     pub values: Vec<AssocValueParam>,
+ }
+ 
++/// Before R2013 an action is class version 1 and its body, version 1 as well,
++/// holds the action's parameters and values and owns the parameters. From
++/// R2013 on both are version 2, and the action holds and owns them. AutoCAD
++/// refuses a drawing with the later form in an older file, so an action read
++/// from one version is written in the form of the other.
++impl AssocAction {
++    pub(crate) fn for_version(
++        &self,
++        document: &crate::CadDocument,
++        r2013: bool,
++    ) -> std::borrow::Cow<'_, Self> {
++        if !r2013 && self.class_version > 1 {
++            return std::borrow::Cow::Owned(Self {
++                class_version: 1,
++                owned_parameters: Vec::new(),
++                values: Vec::new(),
++                ..self.clone()
++            });
++        }
++        match parameter_body_of(document, self.action_body) {
++            Some(body)
++                if r2013
++                    && self.class_version < 2
++                    && !(body.values.is_empty() && body.dependencies.is_empty()) =>
++            {
++                std::borrow::Cow::Owned(Self {
++                    class_version: 2,
++                    owned_parameters: body.dependencies.clone(),
++                    values: body.values.clone(),
++                    ..self.clone()
++                })
++            }
++            _ => std::borrow::Cow::Borrowed(self),
++        }
++    }
++}
++
++impl AssocActionBody {
++    /// The body of the action `owner`, see [`AssocAction::for_version`]; one
++    /// without an action stays as it is.
++    pub(crate) fn for_version(
++        &self,
++        document: &crate::CadDocument,
++        owner: Handle,
++        r2013: bool,
++    ) -> Self {
++        let version = match action_of(document, owner) {
++            Some(action) if !r2013 && action.class_version > 1 => self.version.min(1),
++            Some(action) if r2013 && action.class_version < 2 => self.version.max(2),
++            _ => self.version,
++        };
++        Self { version }
++    }
++}
++
++impl AssocParamBasedActionBody {
++    /// The parameters and values of the action `owner`, where the version
++    /// has them in the body, see [`AssocAction::for_version`].
++    pub(crate) fn for_version(
++        &self,
++        document: &crate::CadDocument,
++        owner: Handle,
++        r2013: bool,
++    ) -> std::borrow::Cow<'_, Self> {
++        match action_of(document, owner) {
++            Some(action) if !r2013 && action.class_version > 1 => std::borrow::Cow::Owned(Self {
++                dependencies: action.owned_parameters.clone(),
++                values: action.values.clone(),
++                ..self.clone()
++            }),
++            _ => std::borrow::Cow::Borrowed(self),
++        }
++    }
++}
++
++fn action_of(document: &crate::CadDocument, handle: Handle) -> Option<&AssocAction> {
++    match document.objects.get(&handle)? {
++        crate::objects::ObjectType::Associative(AssociativeObject {
++            data: AssociativeData::Action(action),
++            ..
++        }) => Some(action),
++        _ => None,
++    }
++}
++
++/// The parameter section of the action body `handle`, if it is of a kind that
++/// has one.
++fn parameter_body_of(
++    document: &crate::CadDocument,
++    handle: Handle,
++) -> Option<&AssocParamBasedActionBody> {
++    let crate::objects::ObjectType::Associative(object) = document.objects.get(&handle)? else {
++        return None;
++    };
++    match &object.data {
++        AssociativeData::ArrayActionBody(value) => Some(&value.parameter_body),
++        AssociativeData::ArrayModifyActionBody(value) => Some(&value.body.parameter_body),
++        AssociativeData::SurfaceActionBody(value) => Some(&value.parameter_body),
++        AssociativeData::SmartCenterActionBody(value) => Some(&value.parameter_body),
++        AssociativeData::AnnotationActionBody(value) => Some(&value.annotation.parameter_body),
++        _ => None,
++    }
++}
++
++impl AssociativeObject {
++    /// The object as a file of the version holds it, see
++    /// [`AssocAction::for_version`].
++    pub(crate) fn for_version(
++        &self,
++        document: &crate::CadDocument,
++        r2013: bool,
++    ) -> std::borrow::Cow<'_, Self> {
++        let owner = self.owner_for_version(document, r2013);
++        let body = |body: &mut AssocActionBody| {
++            *body = body.for_version(document, self.owner, r2013);
++        };
++        let parameters = |parameters: &mut AssocParamBasedActionBody| {
++            *parameters = parameters
++                .for_version(document, self.owner, r2013)
++                .into_owned();
++        };
++        let mut data = match &self.data {
++            data @ (AssociativeData::Action(_)
++            | AssociativeData::Network(_)
++            | AssociativeData::ConstraintGroup(_)
++            | AssociativeData::Variable(_)
++            | AssociativeData::ArrayActionBody(_)
++            | AssociativeData::ArrayModifyActionBody(_)
++            | AssociativeData::SurfaceActionBody(_)
++            | AssociativeData::SmartCenterActionBody(_)
++            | AssociativeData::AnnotationActionBody(_)
++            | AssociativeData::EdgeActionParam(_)) => data.clone(),
++            _ if owner == self.owner => return std::borrow::Cow::Borrowed(self),
++            data => data.clone(),
++        };
++        match &mut data {
++            AssociativeData::Action(value) => {
++                *value = value.for_version(document, r2013).into_owned();
++            }
++            AssociativeData::Network(value) => {
++                value.action = value.action.for_version(document, r2013).into_owned();
++            }
++            AssociativeData::ConstraintGroup(value) => {
++                value.action = value.action.for_version(document, r2013).into_owned();
++            }
++            AssociativeData::Variable(value) => {
++                value.action = value.action.for_version(document, r2013).into_owned();
++            }
++            AssociativeData::ArrayActionBody(value) => {
++                body(&mut value.action_body);
++                parameters(&mut value.parameter_body);
++            }
++            AssociativeData::ArrayModifyActionBody(value) => {
++                body(&mut value.body.action_body);
++                parameters(&mut value.body.parameter_body);
++            }
++            AssociativeData::SurfaceActionBody(value) => {
++                body(&mut value.action_body);
++                parameters(&mut value.parameter_body);
++            }
++            AssociativeData::SmartCenterActionBody(value) => {
++                body(&mut value.action_body);
++                parameters(&mut value.parameter_body);
++            }
++            AssociativeData::AnnotationActionBody(value) => {
++                body(&mut value.action_body);
++                body(&mut value.annotation.action_body);
++                if !r2013 && value.kind != AssocAnnotationKind::RestoreEntityState {
++                    let mut older = value.annotation.older_body().into_owned();
++                    parameters(&mut older);
++                    value.annotation.parameter_body = older;
++                }
++            }
++            AssociativeData::EdgeActionParam(value) => {
++                // Completed only when it moves with its action from an older
++                // version: an arc without its fourth real is damaged else.
++                if !r2013 || owner != self.owner {
++                    value.curve = value.curve_for_version(r2013).into_owned();
++                }
++            }
++            _ => {}
++        }
++        std::borrow::Cow::Owned(Self {
++            owner,
++            data,
++            ..self.clone()
++        })
++    }
++
++    /// The owner in a file of the version: an action's parameter is owned by
++    /// the action's body before R2013 and by the action from then on.
++    fn owner_for_version(&self, document: &crate::CadDocument, r2013: bool) -> Handle {
++        if let Some(action) = action_of(document, self.owner) {
++            let moved = !r2013
++                && action.class_version > 1
++                && !action.action_body.is_null()
++                && action.owned_parameters.contains(&self.handle);
++            return if moved { action.action_body } else { self.owner };
++        }
++        let owned = parameter_body_of(document, self.owner)
++            .is_some_and(|body| r2013 && body.dependencies.contains(&self.handle));
++        let above = match document.objects.get(&self.owner) {
++            Some(crate::objects::ObjectType::Associative(body)) if owned => body.owner,
++            _ => return self.owner,
++        };
++        match action_of(document, above) {
++            Some(action) if action.class_version < 2 => above,
++            _ => self.owner,
++        }
++    }
++}
++
++impl AssocEdgeActionParam {
++    /// The curve as a file of the version holds it: an arc has a fourth real
++    /// from R2013 on.
++    pub(crate) fn curve_for_version(&self, r2013: bool) -> std::borrow::Cow<'_, [AssocCurveValue]> {
++        let wanted = if r2013 { 7 } else { 6 };
++        if self.action_type != 11 || self.curve.len() == wanted || self.curve.len() < 6 {
++            return std::borrow::Cow::Borrowed(&self.curve);
++        }
++        let mut curve = self.curve[..6].to_vec();
++        if r2013 {
++            curve.push(AssocCurveValue::Real(0.0));
++        }
++        std::borrow::Cow::Owned(curve)
++    }
++}
++
+ #[derive(Debug, Clone, PartialEq, Default)]
+ #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+ pub struct AssocNetwork {
+diff --git a/tests/assoc_action_older_version.rs b/tests/assoc_action_older_version.rs
+new file mode 100644
+index 0000000..64e1ab9
+--- /dev/null
++++ b/tests/assoc_action_older_version.rs
+@@ -0,0 +1,154 @@
++//! Before R2013 an associative action is class version 1 and its body, version 1 too, holds the action's parameters
++//! and owns them; from then on both are version 2 and the action holds them. AutoCAD 2025 refuses a 2010 or 2007 DWG
++//! with the later form. An array was converted already; this is a surface's action.
++
++use acadrust::objects::{
++    AssocAction, AssocFaceActionParam, AssocSurfaceActionBody, AssocSurfaceActionKind,
++    AssociativeData, AssociativeObject, ObjectType,
++};
++use acadrust::types::{DxfVersion, Handle};
++use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
++use std::io::Cursor;
++
++struct Handles {
++    action: Handle,
++    body: Handle,
++    parameter: Handle,
++}
++
++fn insert(
++    doc: &mut CadDocument,
++    names: (&str, &str),
++    handle: Handle,
++    owner: Handle,
++    data: AssociativeData,
++) {
++    let mut object = AssociativeObject::new(names.0, names.1);
++    (object.handle, object.owner, object.data) = (handle, owner, data);
++    doc.objects.insert(handle, ObjectType::Associative(object));
++}
++
++/// A trim's action with one parameter, as an R2018 drawing holds it.
++fn modern() -> (CadDocument, Handles) {
++    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
++    let named = doc.header.named_objects_dict_handle;
++    let h = Handles {
++        action: doc.allocate_handle(),
++        body: doc.allocate_handle(),
++        parameter: doc.allocate_handle(),
++    };
++    let action = AssocAction {
++        class_version: 2,
++        action_body: h.body,
++        action_index: 1,
++        owned_parameters: vec![h.parameter],
++        ..Default::default()
++    };
++    insert(
++        &mut doc,
++        ("ACDBASSOCACTION", "AcDbAssocAction"),
++        h.action,
++        named,
++        AssociativeData::Action(action),
++    );
++    let mut body = AssocSurfaceActionBody {
++        kind: AssocSurfaceActionKind::Trim,
++        ..Default::default()
++    };
++    body.action_body.version = 2;
++    insert(
++        &mut doc,
++        (
++            "ACDBASSOCTRIMSURFACEACTIONBODY",
++            "AcDbAssocTrimSurfaceActionBody",
++        ),
++        h.body,
++        h.action,
++        AssociativeData::SurfaceActionBody(body),
++    );
++    let mut parameter = AssocFaceActionParam::default();
++    parameter.single_dependency.action_param.name = "InputFace1".to_string();
++    insert(
++        &mut doc,
++        ("ACDBASSOCFACEACTIONPARAM", "AcDbAssocFaceActionParam"),
++        h.parameter,
++        h.action,
++        AssociativeData::FaceActionParam(parameter),
++    );
++    (doc, h)
++}
++
++fn through_dwg(doc: &CadDocument) -> CadDocument {
++    let bytes = DwgWriter::write_to_vec(doc).unwrap();
++    DwgReader::from_stream(Cursor::new(bytes)).read().unwrap()
++}
++
++fn through_dxf(doc: &CadDocument) -> CadDocument {
++    let bytes = DxfWriter::new(doc).write_to_vec().unwrap();
++    DxfReader::from_reader(Cursor::new(bytes))
++        .unwrap()
++        .read()
++        .unwrap()
++}
++
++fn object(doc: &CadDocument, handle: Handle) -> &AssociativeObject {
++    match doc.objects.get(&handle) {
++        Some(ObjectType::Associative(object)) => object,
++        other => panic!("not an associative object: {other:?}"),
++    }
++}
++
++/// The versions of the action and its body, the parameters each holds and the parameter's owner.
++fn form(doc: &CadDocument, h: &Handles) -> (i16, Vec<Handle>, i32, Vec<Handle>, Handle) {
++    let AssociativeData::Action(action) = &object(doc, h.action).data else {
++        panic!("the action");
++    };
++    let AssociativeData::SurfaceActionBody(body) = &object(doc, h.body).data else {
++        panic!("the body");
++    };
++    (
++        action.class_version,
++        action.owned_parameters.clone(),
++        body.action_body.version,
++        body.parameter_body.dependencies.clone(),
++        object(doc, h.parameter).owner,
++    )
++}
++
++#[test]
++fn an_older_dwg_has_the_older_form() {
++    for version in [DxfVersion::AC1018, DxfVersion::AC1021, DxfVersion::AC1024] {
++        let (mut doc, h) = modern();
++        doc.version = version;
++        let back = through_dwg(&doc);
++        let older = (1, vec![], 1, vec![h.parameter], h.body);
++        assert_eq!(form(&back, &h), older, "{version:?}");
++    }
++}
++
++#[test]
++fn an_older_dxf_has_it_too() {
++    let (mut doc, h) = modern();
++    doc.version = DxfVersion::AC1024;
++    let back = through_dxf(&doc);
++    assert_eq!(form(&back, &h), (1, vec![], 1, vec![h.parameter], h.body));
++}
++
++/// An older drawing saved as a new one.
++#[test]
++fn and_back_again() {
++    let (mut doc, h) = modern();
++    doc.version = DxfVersion::AC1024;
++    let mut older = through_dwg(&doc);
++    older.version = DxfVersion::AC1032;
++    let back = through_dwg(&older);
++    let newer = (2, vec![h.parameter], 2, vec![], h.action);
++    assert_eq!(form(&back, &h), newer);
++}
++
++#[test]
++fn a_new_drawing_keeps_the_later_form() {
++    let (doc, h) = modern();
++    let newer = (2, vec![h.parameter], 2, vec![], h.action);
++    assert_eq!(form(&through_dwg(&doc), &h), newer);
++}
+diff --git a/tests/r2010_inline_constraint_fixture.rs b/tests/r2010_inline_constraint_fixture.rs
+index b434ba8..bb75252 100644
+--- a/tests/r2010_inline_constraint_fixture.rs
++++ b/tests/r2010_inline_constraint_fixture.rs
+@@ -51,7 +51,11 @@ fn synthetic_r2010_inline_group_loads_and_roundtrips_after_edit() {
+             }
+         }
+     }
+-    let expected = group(&document).clone();
++    // The hand-made fixture has the later form of an action in its R2010 file;
++    // it is written in that of the version, 1, as AutoCAD's own have.
++    let mut expected = group(&document).clone();
++    assert_eq!(expected.action.class_version, 2);
++    expected.action.class_version = 1;
+     let dwg = DwgReader::from_stream(Cursor::new(DwgWriter::write_to_vec(&document).unwrap()))
+         .read()
+         .unwrap();

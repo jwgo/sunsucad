@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: thiemotorres <11440640+thiemotorres@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:36:52 +0900
+Subject: [PATCH] The single-line value of a multiline attribute is kept
+
+A multiline attribute has its whole text as an MTEXT and a short text beside it, for a program that shows one line. The
+MTEXT's text took the place of the short one when a DWG was read.
+
+Ported from acadrust 34579511 (#893).
+---
+ src/document/handle_usage/entities.rs                 |  2 ++
+ src/entities/attribute_definition.rs                  |  5 +++++
+ src/entities/attribute_entity.rs                      |  8 ++++++++
+ src/io/dwg/dwg_document_builder.rs                    |  2 ++
+ .../dwg/dwg_stream_readers/object_reader/entities.rs  | 11 +++++++++--
+ 5 files changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/src/document/handle_usage/entities.rs b/src/document/handle_usage/entities.rs
+index 113835b..c71d4a1 100644
+--- a/src/document/handle_usage/entities.rs
++++ b/src/document/handle_usage/entities.rs
+@@ -114,6 +114,7 @@ fn attribute(v: &AttributeEntity, u: &mut HandleUsage, inline: bool) -> Result<(
+         is_multiline: _,
+         line_count: _,
+         embedded_mtext: _,
++        single_line_value: _,
+         attdef_handle: _,
+         lock_position: _,
+     } = v;
+@@ -596,6 +597,7 @@ pub(super) fn visit(e: &EntityType, u: &mut HandleUsage) -> Result<()> {
+                 is_multiline: _,
+                 line_count: _,
+                 embedded_mtext: _,
++                single_line_value: _,
+                 lock_position: _,
+             } = v;
+             if v.embedded_mtext.is_some() || v.is_multiline || v.mtext_flag != MTextFlag::SingleLine
+diff --git a/src/entities/attribute_definition.rs b/src/entities/attribute_definition.rs
+index 6e929cf..604ca0a 100644
+--- a/src/entities/attribute_definition.rs
++++ b/src/entities/attribute_definition.rs
+@@ -233,6 +233,10 @@ pub struct AttributeDefinition {
+     /// The plain attribute text only carries the first line. Keeping the
+     /// embedded object preserves its layout, style, background and full value.
+     pub embedded_mtext: Option<Box<crate::entities::MText>>,
++    /// For a multiline attribute (R2018+): the single-line value as stored in the DWG, before the
++    /// embedded MTEXT contents replaced it in `value`. `None` otherwise.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub single_line_value: Option<String>,
+     /// Lock position in block
+     pub lock_position: bool,
+ }
+@@ -263,6 +267,7 @@ impl AttributeDefinition {
+             is_multiline: false,
+             line_count: 1,
+             embedded_mtext: None,
++            single_line_value: None,
+             lock_position: false,
+         }
+     }
+diff --git a/src/entities/attribute_entity.rs b/src/entities/attribute_entity.rs
+index ac3f6bc..ff1c9af 100644
+--- a/src/entities/attribute_entity.rs
++++ b/src/entities/attribute_entity.rs
+@@ -77,6 +77,10 @@ pub struct AttributeEntity {
+     /// The plain attribute text only carries the first line. Keeping the
+     /// embedded object preserves its layout, style, background and full value.
+     pub embedded_mtext: Option<Box<crate::entities::MText>>,
++    /// For a multiline attribute (R2018+): the single-line value as stored in the DWG, before the
++    /// embedded MTEXT contents replaced it in `value`. `None` otherwise.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub single_line_value: Option<String>,
+     /// Handle of the attribute definition this was created from
+     pub attdef_handle: Handle,
+     /// Lock position in block
+@@ -108,6 +112,7 @@ impl AttributeEntity {
+             is_multiline: false,
+             line_count: 1,
+             embedded_mtext: None,
++            single_line_value: None,
+             attdef_handle: Handle::NULL,
+             lock_position: false,
+         }
+@@ -125,6 +130,8 @@ impl AttributeEntity {
+     ) -> Self {
+         // A multiline attribute keeps its text in the embedded MTEXT too; give it the
+         // instance value, not the definition's default.
++        // the stored single-line value belongs to the definition's own default only
++        let single_line_value = if value.is_none() { attdef.single_line_value.clone() } else { None };
+         let mut embedded_mtext = attdef.embedded_mtext.clone();
+         if let (Some(mtext), Some(value)) = (embedded_mtext.as_mut(), value.as_ref()) {
+             mtext.value = value.clone();
+@@ -162,6 +169,7 @@ impl AttributeEntity {
+             is_multiline: attdef.is_multiline,
+             line_count: attdef.line_count,
+             embedded_mtext,
++            single_line_value,
+             attdef_handle: attdef.common.handle,
+             lock_position: attdef.lock_position,
+         }
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index 20b6e3b..516d85b 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -5538,6 +5538,7 @@ impl DwgDocumentBuilder {
+                     e.mtext_flag = MTextFlag::from_value(data.att_type as i16);
+                     e.is_multiline = data.att_type > 1;
+                     e.line_count = e.default_value.matches("\\P").count() as i16 + 1;
++                    e.single_line_value = data.single_line_value;
+                     e.embedded_mtext = data.embedded_mtext.map(|mtext| {
+                         Box::new(mtext_from_data(mtext, EntityCommon::default(), &maps))
+                     });
+@@ -5599,6 +5600,7 @@ impl DwgDocumentBuilder {
+                     e.mtext_flag = MTextFlag::from_value(data.att_type as i16);
+                     e.is_multiline = data.att_type > 1;
+                     e.line_count = e.value.matches("\\P").count() as i16 + 1;
++                    e.single_line_value = data.single_line_value;
+                     e.embedded_mtext = data.embedded_mtext.map(|mtext| {
+                         Box::new(mtext_from_data(mtext, EntityCommon::default(), &maps))
+                     });
+diff --git a/src/io/dwg/dwg_stream_readers/object_reader/entities.rs b/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
+index dd422c6..5ef7e32 100644
+--- a/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
++++ b/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
+@@ -2360,6 +2360,8 @@ pub struct AttributeCommonData {
+     pub att_version: u8,
+     pub att_type: u8,
+     pub embedded_mtext: Option<MTextData>,
++    /// The single-line value as stored, before a multiline attribute's MTEXT replaces it.
++    pub single_line_value: Option<String>,
+     pub tag: String,
+     /// ATTDEF prompt string. Empty for ATTRIB entities (the stream carries no
+     /// prompt for an attribute instance — it lives on the definition).
+@@ -4557,6 +4559,7 @@ pub fn read_attribute_definition(
+     // A multiline attribute (mtext_type > 1) embeds a full MTEXT here; its text
+     // is the real multiline default value, which the single-line field above
+     // truncates to the first line.
++    let mut single_line_value = None;
+     let embedded_mtext = if att_type > 1 {
+         let mtext = read_embedded_mtext(reader, version, dxf_version);
+         let annotative_data_size = reader.read_bit_short();
+@@ -4565,7 +4568,7 @@ pub fn read_attribute_definition(
+             let _application = reader.read_handle();
+             let _unknown = reader.read_bit_short();
+         }
+-        text_data.value = mtext.value.clone();
++        single_line_value = Some(std::mem::replace(&mut text_data.value, mtext.value.clone()));
+         Some(mtext)
+     } else {
+         None
+@@ -4591,6 +4594,7 @@ pub fn read_attribute_definition(
+         att_version,
+         att_type,
+         embedded_mtext,
++        single_line_value,
+         tag,
+         prompt,
+         field_length,
+@@ -4622,6 +4626,7 @@ pub fn read_attribute_entity(
+     // A multiline attribute (mtext_type > 1) embeds a full MTEXT here; its text
+     // is the real multiline value, which the single-line field above truncates
+     // to the first line ("A" instead of "A\PB").
++    let mut single_line_value = None;
+     let embedded_mtext = if att_type > 1 {
+         let mtext = read_embedded_mtext(reader, version, dxf_version);
+         let annotative_data_size = reader.read_bit_short();
+@@ -4630,7 +4635,7 @@ pub fn read_attribute_entity(
+             let _application = reader.read_handle();
+             let _unknown = reader.read_bit_short();
+         }
+-        text_data.value = mtext.value.clone();
++        single_line_value = Some(std::mem::replace(&mut text_data.value, mtext.value.clone()));
+         Some(mtext)
+     } else {
+         None
+@@ -4652,6 +4657,7 @@ pub fn read_attribute_entity(
+         att_version,
+         att_type,
+         embedded_mtext,
++        single_line_value,
+         tag,
+         prompt: String::new(),
+         field_length,
+@@ -6730,6 +6736,7 @@ mod tests {
+                 assert_eq!(a.text_data.style_handle, 0x6ae0);
+                 assert_eq!(a.embedded_mtext.unwrap().style_handle, 0x6ae1);
+                 assert_eq!(a.text_data.value, "first line\\Psecond line");
++                assert_eq!(a.single_line_value.as_deref(), Some("first line"));
+                 assert_eq!(a.tag, "TITLE");
+                 assert!(a.lock_position);
+                 assert_eq!(a.prompt, if definition { "Enter title" } else { "" });

@@ -1,0 +1,302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lipanconjured <lipanconjured@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:36:51 +0900
+Subject: [PATCH] DWG: the history of a solid from before 2007 goes to its
+ history handle
+
+Before 2007 a solid names its history in a round-trip record; from 2007 it has a handle for it. A drawing of 2000 or 2004
+saved as a later DWG kept the record and an empty handle, so the solid had no history.
+
+Ported from acadrust c33810a6 (#955).
+---
+ src/io/dwg/dwg_writer.rs                |   4 +
+ src/io/dwg/dwg_writer/solid_history.rs  | 132 ++++++++++++++++++++++++
+ tests/solid_history_roundtrip_record.rs | 111 ++++++++++++++++++++
+ 3 files changed, 247 insertions(+)
+ create mode 100644 src/io/dwg/dwg_writer/solid_history.rs
+ create mode 100644 tests/solid_history_roundtrip_record.rs
+
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index 480f0ec..127edec 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -77,6 +77,7 @@ impl DwgWriter {
+         prepare_overall_viewports(&mut prepared);
+         prepare_roundtrip_records(&mut prepared);
+         prepare_table_style_roundtrip(&mut prepared);
++        solid_history::fold(&mut prepared);
+         prepare_plot_style_name_dictionary(&mut prepared);
+         // R2010+ style records own their starting table; older ones keep it
+         // in the extension dictionary.
+@@ -186,6 +187,7 @@ impl DwgWriter {
+         prepare_overall_viewports(&mut prepared);
+         prepare_roundtrip_records(&mut prepared);
+         prepare_table_style_roundtrip(&mut prepared);
++        solid_history::fold(&mut prepared);
+         prepare_plot_style_name_dictionary(&mut prepared);
+         // R2010+ style records own their starting table; older ones keep it
+         // in the extension dictionary.
+@@ -1585,6 +1587,8 @@ fn add_missing_classes(document: &mut CadDocument) {
+     }
+ }
+ 
++mod solid_history;
++
+ /// Bring a document into shape for a version older than the one it came from.
+ ///
+ /// R14 and older expect a VxTable record per viewport. Style dictionaries are
+diff --git a/src/io/dwg/dwg_writer/solid_history.rs b/src/io/dwg/dwg_writer/solid_history.rs
+new file mode 100644
+index 0000000..874bac7
+--- /dev/null
++++ b/src/io/dwg/dwg_writer/solid_history.rs
+@@ -0,0 +1,132 @@
++//! Solid history kept the pre-R2007 way, written into a DWG of R2007 or
++//! later the way those versions hold it.
++//!
++//! Before R2007 a 3DSOLID (REGION, BODY, SURFACE) names its history object
++//! (an `AcDbShHistory` whose owner is the solid) from an
++//! `ACAD_XREC_ROUNDTRIP` XRECORD in its extension dictionary:
++//! `102 ACAD_SOLID_HIST`, then the history as a hard owner (`360`). From
++//! R2007 the solid names its history itself, through its history handle, and
++//! a file that keeps the record and a null handle has a history object whose
++//! owner does not name it.
++
++use std::borrow::Cow;
++
++use crate::document::CadDocument;
++use crate::entities::EntityType;
++use crate::objects::ObjectType;
++use crate::types::{DxfVersion, Handle};
++
++/// The extension dictionary entry of a newer version's data kept in an
++/// older file.
++const ROUNDTRIP: &str = "ACAD_XREC_ROUNDTRIP";
++/// The key the round-trip record gives a solid's history under
++/// (`ACAD_SOLID_HIST`, `ACAD_SOLID_HIST1`, ...).
++const SOLID_HISTORY: &str = "ACAD_SOLID_HIST";
++/// A round-trip record's key group and its hard-owner reference group.
++const KEY: i32 = 102;
++const HARD_OWNER: i32 = 360;
++/// The first version whose solids hold a history handle.
++const HISTORY_HANDLE_FROM: DxfVersion = DxfVersion::AC1021;
++
++/// Moves each solid's history from its round-trip record into its history
++/// handle, dropping the record (and the extension dictionary, when that
++/// leaves it empty).
++pub(super) fn fold(document: &mut Cow<'_, CadDocument>) {
++    if document.version < HISTORY_HANDLE_FROM {
++        return;
++    }
++    let doc: &CadDocument = document.as_ref();
++    let folds: Vec<Fold> = doc
++        .entities()
++        .filter_map(|entity| fold_of(doc, entity))
++        .collect();
++    if folds.is_empty() {
++        return;
++    }
++    let document = document.to_mut();
++    for fold in folds {
++        match document.get_entity_mut(fold.entity) {
++            Some(EntityType::Solid3D(e)) => e.history_handle = Some(fold.history),
++            Some(EntityType::Region(e)) => e.history_handle = Some(fold.history),
++            Some(EntityType::Body(e)) => e.history_handle = Some(fold.history),
++            Some(EntityType::Surface(e)) => e.history_handle = Some(fold.history),
++            _ => continue,
++        }
++        let mut now_empty = false;
++        if let Some(ObjectType::Dictionary(entries)) = document.objects.get_mut(&fold.dictionary) {
++            entries.entries.retain(|(name, handle)| {
++                !(name.eq_ignore_ascii_case(ROUNDTRIP) && *handle == fold.record)
++            });
++            entries
++                .hard_owner_entries
++                .retain(|name| !name.eq_ignore_ascii_case(ROUNDTRIP));
++            now_empty = entries.entries.is_empty();
++        }
++        document.objects.remove(&fold.record);
++        if now_empty {
++            document.objects.remove(&fold.dictionary);
++            document.xdic_by_handle.remove(&fold.entity);
++            if let Some(entity) = document.get_entity_mut(fold.entity) {
++                entity.common_mut().xdictionary_handle = None;
++            }
++        }
++    }
++}
++
++/// A solid whose history its round-trip record names: the solid, its
++/// extension dictionary, the record and the history.
++struct Fold {
++    entity: Handle,
++    dictionary: Handle,
++    record: Handle,
++    history: Handle,
++}
++
++fn fold_of(document: &CadDocument, entity: &EntityType) -> Option<Fold> {
++    let current = match entity {
++        EntityType::Solid3D(e) => e.history_handle,
++        EntityType::Region(e) => e.history_handle,
++        EntityType::Body(e) => e.history_handle,
++        EntityType::Surface(e) => e.history_handle,
++        _ => return None,
++    };
++    if current.is_some_and(|handle| !handle.is_null()) {
++        return None;
++    }
++    let handle = entity.common().handle;
++    let dictionary = entity
++        .common()
++        .xdictionary_handle
++        .or_else(|| document.extension_dictionary_handle(handle))?;
++    let Some(ObjectType::Dictionary(entries)) = document.objects.get(&dictionary) else {
++        return None;
++    };
++    let record = entries.get(ROUNDTRIP)?;
++    let Some(ObjectType::XRecord(xrecord)) = document.objects.get(&record) else {
++        return None;
++    };
++    // Only a record that holds the solid's history and nothing else.
++    let mut keys = xrecord
++        .entries
++        .iter()
++        .filter(|entry| entry.code == KEY)
++        .filter_map(|entry| entry.value.as_string())
++        .peekable();
++    if keys.peek().is_none() || !keys.all(|key| key.starts_with(SOLID_HISTORY)) {
++        return None;
++    }
++    let history = xrecord
++        .entries
++        .iter()
++        .find(|entry| entry.code == HARD_OWNER)
++        .and_then(|entry| entry.value.as_handle())?;
++    let Some(ObjectType::DynamicBlock(object)) = document.objects.get(&history) else {
++        return None;
++    };
++    (object.owner == handle).then_some(Fold {
++        entity: handle,
++        dictionary,
++        record,
++        history,
++    })
++}
+diff --git a/tests/solid_history_roundtrip_record.rs b/tests/solid_history_roundtrip_record.rs
+new file mode 100644
+index 0000000..deba54d
+--- /dev/null
++++ b/tests/solid_history_roundtrip_record.rs
+@@ -0,0 +1,111 @@
++//! Before R2007 a 3DSOLID (REGION, BODY, SURFACE) names its history object
++//! (an `AcDbShHistory` owned by the solid) from an `ACAD_XREC_ROUNDTRIP`
++//! XRECORD in its extension dictionary: `102 ACAD_SOLID_HIST`, then the
++//! history as a hard owner (`360`). From R2007 the solid names its history
++//! itself, through its history handle. A DWG write for R2007 or later must
++//! move the history from the record into the handle; otherwise the history
++//! object names an owner that does not point back to it.
++
++use std::io::Cursor;
++
++use acadrust::entities::{solid3d::Solid3D, EntityType};
++use acadrust::objects::{
++    ObjectType, SolidHistoryBox, SolidHistoryNodeBase, SolidHistoryOperation, XRecord,
++};
++use acadrust::types::{DxfVersion, Handle};
++use acadrust::{CadDocument, DwgReader, DwgWriter};
++
++const ROUNDTRIP: &str = "ACAD_XREC_ROUNDTRIP";
++const SOLID_HISTORY: &str = "ACAD_SOLID_HIST";
++
++/// A solid at `version` whose history is named only from a round-trip
++/// record holding the keys `keys`, each followed by the history handle.
++/// Returns the document, the solid, its history object and the record.
++fn document(version: DxfVersion, keys: &[&str]) -> (CadDocument, Handle, Handle, Handle) {
++    let mut doc = CadDocument::with_version(version);
++    let solid = doc.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
++    let history = doc
++        .create_solid_history(
++            solid,
++            SolidHistoryOperation::Box(SolidHistoryBox {
++                base: SolidHistoryNodeBase::new(1),
++                length: 2.0,
++                width: 3.0,
++                height: 4.0,
++                ..SolidHistoryBox::default()
++            }),
++        )
++        .unwrap()
++        .root;
++    // The layout before R2007: no history handle on the solid.
++    match doc.get_entity_mut(solid) {
++        Some(EntityType::Solid3D(value)) => value.history_handle = None,
++        other => panic!("no solid: {other:?}"),
++    }
++    let dictionary = doc.ensure_extension_dictionary(solid);
++    let mut record = XRecord::new();
++    record.handle = doc.allocate_handle();
++    record.owner = dictionary;
++    for key in keys {
++        record.add_string(102, *key);
++        record.add_handle(360, history);
++    }
++    let record_handle = record.handle;
++    doc.objects
++        .insert(record_handle, ObjectType::XRecord(record));
++    match doc.objects.get_mut(&dictionary) {
++        Some(ObjectType::Dictionary(value)) => value.add_entry(ROUNDTRIP, record_handle),
++        other => panic!("no extension dictionary: {other:?}"),
++    }
++    (doc, solid, history, record_handle)
++}
++
++fn dwg_roundtrip(doc: &CadDocument) -> CadDocument {
++    let bytes = DwgWriter::write_to_vec(doc).expect("DWG write");
++    DwgReader::from_stream(Cursor::new(bytes))
++        .read()
++        .expect("DWG read")
++}
++
++fn history_handle(doc: &CadDocument, solid: Handle) -> Option<Handle> {
++    match doc.get_entity(solid) {
++        Some(EntityType::Solid3D(value)) => value.history_handle,
++        other => panic!("no solid: {other:?}"),
++    }
++}
++
++fn history_owner(doc: &CadDocument, history: Handle) -> Handle {
++    match doc.objects.get(&history) {
++        Some(ObjectType::DynamicBlock(value)) => value.owner,
++        other => panic!("no history object: {other:?}"),
++    }
++}
++
++#[test]
++fn a_dwg_from_r2007_names_the_history_from_the_solid() {
++    for version in [DxfVersion::AC1021, DxfVersion::AC1024, DxfVersion::AC1032] {
++        let (doc, solid, history, record) = document(version, &[SOLID_HISTORY]);
++        let read = dwg_roundtrip(&doc);
++        assert_eq!(history_handle(&read, solid), Some(history), "{version:?}");
++        assert_eq!(history_owner(&read, history), solid, "{version:?}");
++        assert!(
++            !read.objects.contains_key(&record),
++            "{version:?}: the round-trip record is still written"
++        );
++    }
++}
++
++#[test]
++fn a_dwg_before_r2007_keeps_the_round_trip_record() {
++    let (doc, _, _, record) = document(DxfVersion::AC1018, &[SOLID_HISTORY]);
++    let read = dwg_roundtrip(&doc);
++    assert!(read.objects.contains_key(&record));
++}
++
++#[test]
++fn a_round_trip_record_with_other_keys_is_kept() {
++    let (doc, solid, _, record) = document(DxfVersion::AC1032, &[SOLID_HISTORY, "OTHER_DATA"]);
++    let read = dwg_roundtrip(&doc);
++    assert!(read.objects.contains_key(&record));
++    assert_eq!(history_handle(&read, solid), None);
++}

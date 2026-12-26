@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: newwo <daugf2527@gmail.com>
+Date: Sat, 26 Dec 2026 12:36:40 +0900
+Subject: [PATCH] Layers keep the order of the drawing's layer table
+
+A DWG lists them in its layer control; they were read in the order of their handles.
+
+Ported from acadrust e480c8e3 (#1667).
+---
+ src/io/dwg/dwg_document_builder.rs | 25 ++++++++++++++++++--
+ src/tables/mod.rs                  |  5 ++++
+ tests/dwg_layer_control_order.rs   | 38 ++++++++++++++++++++++++++++++
+ 3 files changed, 66 insertions(+), 2 deletions(-)
+ create mode 100644 tests/dwg_layer_control_order.rs
+
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index 807181a..20b6e3b 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -1099,6 +1099,7 @@ impl DwgDocumentBuilder {
+         // cross-references (e.g. layer → linetype name) can be resolved
+         // using the fully-populated handle→name maps.
+         let mut block_control_entries = Vec::new();
++        let mut layer_order = HashMap::default();
+         enum ParsedEntry {
+             Layer(u64, tables::LayerData),
+             Block(u64, tables::BlockHeaderData),
+@@ -1114,6 +1115,7 @@ impl DwgDocumentBuilder {
+             /// These are the authoritative active model/paper space designation —
+             /// the file header's block handles are unreliable on some versions.
+             BlockControl(u64, u64, Vec<u64>),
++            LayerControl(Vec<u64>),
+             VxControl(Vec<u64>),
+         }
+         let mut parsed_entries: Vec<ParsedEntry> = Vec::new();
+@@ -1417,6 +1419,10 @@ impl DwgDocumentBuilder {
+                                 tables::read_block_header(&mut reader, self.obj_reader.version());
+                             Some(ParsedEntry::Block(obj_handle, data))
+                         }
++                        OBJ_LAYER_CONTROL => {
++                            let data = tables::read_table_control(&mut reader);
++                            Some(ParsedEntry::LayerControl(data.entry_handles))
++                        }
+                         OBJ_BLOCK_CONTROL => {
+                             // Capture the authoritative *Model_Space / *Paper_Space
+                             // designation (hard-owner refs) so block-name dedup can
+@@ -1521,6 +1527,13 @@ impl DwgDocumentBuilder {
+                                     document.header.paper_space_block_handle = Handle::from(*p);
+                                 }
+                             }
++                            ParsedEntry::LayerControl(handles) => {
++                                for (index, &handle) in handles.iter().enumerate() {
++                                    if handle != 0 {
++                                        layer_order.entry(handle).or_insert(index);
++                                    }
++                                }
++                            }
+                             ParsedEntry::VxControl(handles) => {
+                                 document.vx_control_entries =
+                                     handles.iter().copied().map(Handle::from).collect();
+@@ -1529,7 +1542,7 @@ impl DwgDocumentBuilder {
+                         // The block control is not a table record — don't store it.
+                         if !matches!(
+                             entry,
+-                            ParsedEntry::BlockControl(..) | ParsedEntry::VxControl(..)
++                            ParsedEntry::BlockControl(..) | ParsedEntry::LayerControl(..) | ParsedEntry::VxControl(..)
+                         ) {
+                             parsed_entries.push(entry);
+                         }
+@@ -2284,10 +2297,18 @@ impl DwgDocumentBuilder {
+                 }
+                 // Block control is consumed during Pass 1 (header seeding); it is
+                 // never stored as a parsed table entry.
+-                ParsedEntry::BlockControl(..) | ParsedEntry::VxControl(..) => {}
++                ParsedEntry::BlockControl(..) | ParsedEntry::LayerControl(..) | ParsedEntry::VxControl(..) => {}
+             }
+         }
+ 
++        // The handle-sorted decoding pass does not reflect LAYER_CONTROL
++        // order. Keep unlisted layers in decode order after live members.
++        if !layer_order.is_empty() {
++            document.layers.sort_by_key(|layer| {
++                layer_order.get(&layer.handle.value()).copied().unwrap_or(usize::MAX)
++            });
++        }
++
+         // Build a reverse map: entity_handle → block_record_handle
+         // from the canonical entity_handles (R2004+). R13-R2000 chains
+         // are resolved after Pass 2 supplies their entity links below.
+diff --git a/src/tables/mod.rs b/src/tables/mod.rs
+index 284db66..f123b0c 100644
+--- a/src/tables/mod.rs
++++ b/src/tables/mod.rs
+@@ -119,6 +119,11 @@ impl<T: TableEntry> Table<T> {
+         }
+     }
+ 
++    /// Reorder entries stably without rebuilding keys for duplicate names.
++    pub(crate) fn sort_by_key(&mut self, key: impl Fn(&T) -> usize) {
++        self.entries.sort_by(|_, a, _, b| key(a).cmp(&key(b)));
++    }
++
+     /// Get the table's handle
+     pub fn handle(&self) -> Handle {
+         self.handle
+diff --git a/tests/dwg_layer_control_order.rs b/tests/dwg_layer_control_order.rs
+new file mode 100644
+index 0000000..0a52be0
+--- /dev/null
++++ b/tests/dwg_layer_control_order.rs
+@@ -0,0 +1,38 @@
++use acadrust::tables::Layer;
++use acadrust::types::DxfVersion;
++use acadrust::{CadDocument, DwgReader, DwgWriter};
++use std::io::Cursor;
++
++fn check_order(version: DxfVersion, move_zero: bool) {
++    let mut doc = CadDocument::with_version(version);
++    let first = doc.allocate_handle();
++    let second = doc.allocate_handle();
++    if move_zero {
++        let last = doc.allocate_handle();
++        doc.layers.get_mut("0").unwrap().handle = last;
++    }
++    for (name, handle) in [("Z", second), ("A", first)] {
++        let mut layer = Layer::new(name);
++        layer.handle = handle;
++        doc.layers.add(layer).unwrap();
++    }
++    let order = |d: &CadDocument| {
++        d.layers
++            .iter()
++            .map(|l| (l.name.clone(), l.handle))
++            .collect::<Vec<_>>()
++    };
++    let bytes = DwgWriter::write_to_vec(&doc).unwrap();
++    let back = DwgReader::from_stream(Cursor::new(bytes)).read().unwrap();
++    assert_eq!(order(&back), order(&doc));
++}
++
++#[test]
++fn layer_zero_can_have_the_largest_handle() {
++    check_order(DxfVersion::AC1015, true);
++}
++
++#[test]
++fn nonzero_layers_retain_control_order() {
++    check_order(DxfVersion::AC1032, false);
++}

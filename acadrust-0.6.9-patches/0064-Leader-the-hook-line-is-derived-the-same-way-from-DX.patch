@@ -1,0 +1,620 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Luk=C3=A1=C5=A1=20Moravec?= <morki@morki.cz>
+Date: Sat, 26 Dec 2026 12:36:00 +0900
+Subject: [PATCH] Leader: the hook line is derived the same way from DXF and
+ DWG
+
+A leader to a text ends in a flat piece one arrow long. A DXF lists the point where it starts, no DWG does: a drawing
+opened from a DWG had the leader's last segment run straight to the text, and one saved from a DXF got a vertex more.
+The vertex is now taken out when a DXF is read and put back when one is written.
+
+Ported from acadrust d4c00cb9 (#1530), without the changes to its own drawing and exploding, which this app does not use, and with the arrow read from the DSTYLE group directly.
+---
+ src/entities/leader.rs                        | 101 ++++++++-
+ src/io/dwg/dwg_document_builder.rs            |  12 +-
+ .../object_writer/entities.rs                 |   7 +-
+ src/io/dxf/reader.rs                          |  60 +++++
+ src/io/dxf/reader/section_reader.rs           |   5 +
+ src/io/dxf/writer/section_writer.rs           |  37 ++-
+ tests/issue176.rs                             |  20 +-
+ tests/leader_hookline.rs                      | 210 ++++++++++++++++++
+ 8 files changed, 425 insertions(+), 27 deletions(-)
+ create mode 100644 tests/leader_hookline.rs
+
+diff --git a/src/entities/leader.rs b/src/entities/leader.rs
+index cc37759..98743e4 100644
+--- a/src/entities/leader.rs
++++ b/src/entities/leader.rs
+@@ -120,15 +120,28 @@ pub struct Leader {
+     pub path_type: LeaderPathType,
+     /// Creation type (what annotation is attached)
+     pub creation_type: LeaderCreationType,
+-    /// Hookline direction
++    /// Which way the hook line runs from the leader's end, seen against
++    /// [`horizontal_direction`](Self::horizontal_direction) (DXF 74, a bit
++    /// in DWG).
+     pub hookline_direction: HooklineDirection,
+-    /// Hookline enabled
++    /// Whether the leader ends in a hook line: a segment one arrow long
++    /// (DIMASZ times DIMSCALE) along the horizontal direction, ending at the
++    /// last vertex (see [`hookline_start`](Self::hookline_start)).
++    ///
++    /// DXF has the flag as group 75 and then lists the point the hook
++    /// starts at as one more vertex before the last; the DXF reader takes
++    /// that vertex out and the DXF writer puts it back. No DWG version
++    /// stores the flag or that vertex: a leader read from DWG has a hook
++    /// when AutoCAD would draw one, which is for a straight text or
++    /// tolerance leader whose last segment is more than 15 degrees off the
++    /// horizontal direction.
+     pub hookline_enabled: bool,
+     /// Text annotation height
+     pub text_height: f64,
+     /// Text annotation width
+     pub text_width: f64,
+-    /// Leader vertices (arrow point first)
++    /// Leader vertices (arrow point first). The point a hook line starts
++    /// at is not one of them: the last vertex is where the hook ends.
+     pub vertices: Vec<Vector3>,
+     /// Override color for leader
+     pub override_color: Color,
+@@ -146,7 +159,9 @@ pub struct Leader {
+     pub origin: Vector3,
+     /// R13/R14 dimension gap used by the leader.
+     pub dimension_gap: f64,
+-    /// Arrowhead type flags. Bit 3 controls the hookline state.
++    /// The R13/R14 arrowhead type field, kept as the file has it. It does
++    /// not say whether the leader has a hook line: AutoCAD saves 8 for a
++    /// spline leader without one and 0 for a hooked text leader.
+     pub arrowhead_type: i16,
+     /// R13/R14 arrow size.
+     pub arrow_size: f64,
+@@ -310,7 +325,83 @@ impl Leader {
+         self.hookline_enabled = enabled;
+     }
+ 
+-    /// Whether R2000+ AutoCAD draws a hook that is not stored in the vertices.
++    /// Where the hook line starts: `arrow_size` (DIMASZ times DIMSCALE of
++    /// the leader's dimension style) before the last vertex along the
++    /// horizontal direction, on the side the last segment comes from.
++    /// [`hookline_direction`](Self::hookline_direction) decides when that
++    /// segment has no extent along the horizontal direction. The hook runs
++    /// from this point to the last vertex, and the leader's last segment
++    /// ends here instead of at the last vertex.
++    ///
++    /// The sense of the flag: the DXF reference calls 0 a hook line that
++    /// "is the opposite direction from the horizontal vector" and 1 one in
++    /// the same direction, without saying from which end. The leader of the
++    /// ACadSharp sample drawings (`sample_AC1014` to `sample_AC1032`, DWG
++    /// and DXF) settles it: its flag is 0, its last segment heads along the
++    /// horizontal vector, and the DXF lists the start of the hook 2.5 (one
++    /// arrow) *before* the last vertex along that vector. So the direction
++    /// is the one from the last vertex back to the start of the hook: with
++    /// 0 ([`HooklineDirection::Opposite`]) the start is at the last vertex
++    /// minus the horizontal vector, with 1 at the last vertex plus it. That
++    /// leader does not have a last segment square to the horizontal vector,
++    /// and neither has any other drawing at hand (the LibreDWG `Leader`
++    /// pairs hold a spline leader, which has no hook): for such a segment
++    /// the flag is applied in the sense read from that one leader.
++    ///
++    /// `None` for a leader without a hook: the flag is off, the path is a
++    /// spline, there are fewer than two vertices, or the size is not
++    /// positive.
++    pub fn hookline_start(&self, arrow_size: f64) -> Option<Vector3> {
++        if !self.hookline_enabled
++            || self.path_type == LeaderPathType::Spline
++            || self.vertices.len() < 2
++            || !(arrow_size.is_finite() && arrow_size > 0.0)
++        {
++            return None;
++        }
++        let along = if self.horizontal_direction.length_squared() > 1e-20 {
++            self.horizontal_direction.normalize()
++        } else {
++            crate::types::Matrix3::arbitrary_axis(self.normal) * Vector3::UNIT_X
++        };
++        let last = self.vertices[self.vertices.len() - 1];
++        let before = self.vertices[self.vertices.len() - 2];
++        let heading = (last - before).dot(&along);
++        let side = if heading.abs() > 1e-9 {
++            heading.signum()
++        } else if self.hookline_direction == HooklineDirection::Same {
++            -1.0
++        } else {
++            1.0
++        };
++        Some(last - along * (side * arrow_size))
++    }
++
++    /// The length of the arrowhead: DIMASZ times DIMSCALE of `style`, the
++    /// leader's dimension style, each as the leader's own `DSTYLE` overrides
++    /// give it. DIMSCALE 0 scales by the layout, and no factor is known here.
++    pub(crate) fn arrow_length(&self, style: &crate::tables::DimStyle) -> f64 {
++        use crate::xdata::XDataValue as V;
++        let own = |code: i16| {
++            let record = self.common.extended_data.get_record("ACAD")?;
++            let start = record.values.iter().position(
++                |v| matches!(v, V::String(s) if s.eq_ignore_ascii_case("DSTYLE")),
++            )?;
++            // A `{`, then pairs of a DIMSTYLE group code and its value.
++            let pairs = record.values.get(start + 2..)?;
++            pairs.chunks_exact(2).take_while(|pair| matches!(pair[0], V::Integer16(_))).find_map(
++                |pair| match pair {
++                    [V::Integer16(c), V::Real(v) | V::Distance(v) | V::ScaleFactor(v)] if *c == code => Some(*v),
++                    _ => None,
++                },
++            )
++        };
++        let scale = own(40).unwrap_or(style.dimscale);
++        let scale = if scale.is_finite() && scale != 0.0 { scale } else { 1.0 };
++        (own(41).unwrap_or(style.dimasz) * scale).abs()
++    }
++
++    /// Whether AutoCAD draws a hook that is not stored in the vertices.
+     ///
+     /// The record has no hook flag after R14. A straight text leader gets a
+     /// hook when the last segment's smaller angle to `horizontal_direction`
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index 93f99df..d7b5cb9 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -4860,13 +4860,11 @@ impl DwgDocumentBuilder {
+                     e.dwg_unknown_bit4 = data.unknown_bit4;
+                     e.dwg_unknown_bit5 = data.unknown_bit5;
+                     e.dwg_unknown_short1 = data.unknown_short1;
+-                    // R13–R14 stores the hook in bit 3 of the arrowhead field.
+-                    // Later versions derive it from the leader geometry.
+-                    e.hookline_enabled = if self.obj_reader.version().r13_14_only() {
+-                        (data.arrowhead_type & 8) != 0
+-                    } else {
+-                        e.derived_hookline_enabled()
+-                    };
++                    // No version stores the hook: it follows from the
++                    // leader's geometry. The R13-R14 arrowhead field is not
++                    // it (AutoCAD saves 8 there for a spline leader, which
++                    // has no hook, and 0 for a hooked text leader).
++                    e.hookline_enabled = e.derived_hookline_enabled();
+                     let _ = document.add_entity(EntityType::Leader(e));
+                 }
+                 OBJ_TOLERANCE => {
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index ebc74cf..50a485a 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -1845,12 +1845,9 @@ impl<'a> DwgObjectWriter<'a> {
+ 
+         // R13-R14 names this field arrowhead type.  R2000+ retains the same
+         // stream slot as an undocumented bit-short.
++        // The hook line is in neither: a reader derives it from the geometry.
+         let arrowhead_or_unknown = if self.version.r13_14_only() {
+-            if e.hookline_enabled {
+-                e.arrowhead_type | 8
+-            } else {
+-                e.arrowhead_type & !8
+-            }
++            e.arrowhead_type
+         } else {
+             e.dwg_unknown_short1
+         };
+diff --git a/src/io/dxf/reader.rs b/src/io/dxf/reader.rs
+index f07d2eb..dfa7bc9 100644
+--- a/src/io/dxf/reader.rs
++++ b/src/io/dxf/reader.rs
+@@ -398,6 +398,7 @@ impl DxfReader {
+         // (R12 STYLE entries) only receive their handles there, so running this
+         // earlier would resolve every reference to a null handle.
+         rewire_stale_text_style_references(&mut document);
++        drop_leader_hook_vertices(&mut document);
+         rewire_dangling_layout_block_records(&mut document);
+         if document.version < crate::types::DxfVersion::AC1032 {
+             super::multiline_attributes::merge(&mut document);
+@@ -1003,6 +1004,65 @@ fn rewire_dangling_layout_block_records(document: &mut CadDocument) {
+     }
+ }
+ 
++/// Takes the point a hook line starts at out of the vertices of the hooked
++/// leaders of a DXF drawing.
++///
++/// AutoCAD writes a LEADER with a hook (group 75 is 1) with that point as
++/// one more vertex before the last. DWG has no such vertex and the model
++/// follows DWG ([`Leader::vertices`](crate::entities::Leader)). The vertex
++/// before the last is taken for that point when the last two vertices lie
++/// along the horizontal direction and are one arrow apart: DIMASZ times
++/// DIMSCALE of the leader's dimension style with its `DSTYLE` overrides,
++/// which is how long AutoCAD draws a hook. A file of another writer that
++/// sets the flag and lists the leader's own vertices only keeps them, unless
++/// its last segment happens to be exactly that long and that way.
++///
++/// Runs after the whole file is read: the styles need not come before the
++/// entities.
++fn drop_leader_hook_vertices(document: &mut CadDocument) {
++    use crate::entities::leader::LeaderPathType;
++    let mut hooked: Vec<(Handle, f64)> = Vec::new();
++    for entity in document.entities() {
++        let EntityType::Leader(leader) = entity else {
++            continue;
++        };
++        if !leader.hookline_enabled
++            || leader.path_type != LeaderPathType::StraightLine
++            || leader.vertices.len() < 3
++        {
++            continue;
++        }
++        let Some(style) = document.dim_styles.get(&leader.dimension_style) else {
++            continue;
++        };
++        hooked.push((leader.common.handle, leader.arrow_length(style)));
++    }
++    if hooked.is_empty() {
++        return;
++    }
++    let sizes: HashMap<Handle, f64> = hooked.into_iter().collect();
++    for entity in document.entities_mut_keep_raw() {
++        let EntityType::Leader(leader) = entity else {
++            continue;
++        };
++        let Some(&arrow) = sizes.get(&leader.common.handle) else {
++            continue;
++        };
++        let count = leader.vertices.len();
++        if count < 3 || !(arrow.is_finite() && arrow > 1e-12) {
++            continue;
++        }
++        let hook = leader.vertices[count - 1] - leader.vertices[count - 2];
++        let along = leader.horizontal_direction;
++        let (length, axis) = (hook.length(), along.length());
++        // What a coordinate loses as text, and no more.
++        let one_arrow = (length - arrow).abs() <= 1e-6 * arrow;
++        if one_arrow && axis > 1e-12 && hook.cross(&along).length() <= 1e-6 * length * axis {
++            leader.vertices.remove(count - 2);
++        }
++    }
++}
++
+ /// Re-point text-style handles on default records that no longer resolve to a
+ /// text style.
+ ///
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index f85a752..4418403 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -18292,6 +18292,11 @@ impl<'a> SectionReader<'a> {
+         if let Some(pt) = annotation_offset.get_point() {
+             leader.annotation_offset = pt;
+         }
++        // A hooked leader lists the point its hook starts at as one more
++        // vertex before the last, which the model does not keep: the reader
++        // takes it out once the dimension styles are known
++        // (`drop_leader_hook_vertices`), since the length of a hook is what
++        // tells it from a last segment of the leader's own.
+         // DXF has no origin group; DWG stores the first vertex there.
+         if let Some(first) = leader.vertices.first() {
+             leader.origin = *first;
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index 984aaa5..76fe81b 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -98,6 +98,9 @@ pub struct SectionWriter<'a, W: DxfStreamWriter> {
+     /// Text-style names needed by legacy TABLE records, which store names
+     /// while the DWG model stores handles.
+     text_style_names: HashMap<Handle, String>,
++    /// The dimension styles by upper-case name: a hooked LEADER's extra
++    /// vertex lies one arrow of its style before its end.
++    dim_styles: HashMap<String, DimStyle>,
+     /// Block-record names needed by legacy TABLE INSERT data.
+     block_record_names: HashMap<Handle, String>,
+     /// Reactors of objects whose model has no reactor list (SCALE,
+@@ -145,6 +148,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             normal_plotstyle_handle: Handle::NULL,
+             byblock_material_handle: Handle::NULL,
+             text_style_names: HashMap::new(),
++            dim_styles: HashMap::new(),
+             block_record_names: HashMap::new(),
+             kept_reactors: HashMap::new(),
+             loft_input_entities: HashMap::new(),
+@@ -338,8 +342,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             set.insert(r.handle());
+             self.text_style_names.insert(r.handle(), r.name.clone());
+         }
++        self.dim_styles.clear();
+         for r in document.dim_styles.iter() {
+             set.insert(r.handle());
++            self.dim_styles.insert(r.name.to_uppercase(), r.clone());
+         }
+         for r in document.app_ids.iter() {
+             set.insert(r.handle());
+@@ -6278,6 +6284,21 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         Ok(())
+     }
+ 
++    /// The length of `leader`'s arrowhead, which is the length of its hook
++    /// line: DIMASZ times DIMSCALE of its dimension style with its own
++    /// `DSTYLE` overrides; without the style, the size an R13/R14 record
++    /// stored, else DIMASZ of the standard style.
++    fn leader_arrow_size(&self, leader: &Leader) -> f64 {
++        match self
++            .dim_styles
++            .get(&leader.dimension_style.to_uppercase())
++        {
++            Some(style) => leader.arrow_length(style),
++            None if leader.arrow_size > 1e-9 => leader.arrow_size,
++            None => 0.18,
++        }
++    }
++
+     /// Write LEADER entity
+     fn write_leader(&mut self, leader: &Leader, owner: Handle) -> Result<()> {
+         self.writer.write_entity_type("LEADER")?;
+@@ -6311,11 +6332,23 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         // Text width
+         self.writer.write_double(41, leader.text_width)?;
+ 
++        // A hooked leader lists the point its hook starts at before its
++        // last vertex: one arrow (DIMASZ times DIMSCALE, with the leader's
++        // own overrides) back along the horizontal direction.
++        let hook_start = leader.hookline_start(self.leader_arrow_size(leader));
++        let last = leader.vertices.len().saturating_sub(1);
++
+         // Number of vertices
+-        self.writer.write_i16(76, leader.vertices.len() as i16)?;
++        self.writer.write_i16(
++            76,
++            (leader.vertices.len() + usize::from(hook_start.is_some())) as i16,
++        )?;
+ 
+         // Vertices
+-        for vertex in &leader.vertices {
++        for (index, vertex) in leader.vertices.iter().enumerate() {
++            if let Some(start) = hook_start.filter(|_| index == last) {
++                self.writer.write_point3d(10, start)?;
++            }
+             self.writer.write_point3d(10, *vertex)?;
+         }
+ 
+diff --git a/tests/issue176.rs b/tests/issue176.rs
+index 1d4e009..00a314e 100644
+--- a/tests/issue176.rs
++++ b/tests/issue176.rs
+@@ -70,15 +70,19 @@ fn r2000_dwg_derives_the_text_leader_hook() {
+ }
+ 
+ #[test]
+-fn r14_dwg_keeps_the_stored_hook_bit() {
+-    let mut stored = leader_ending_at(0.0);
+-    stored.hookline_enabled = true;
+-    assert!(round_trip(DxfVersion::AC1014, stored).hookline_enabled);
++fn r14_dwg_derives_the_hook_like_later_versions() {
++    // The R13/R14 arrowhead field was read as a hook bit. AutoCAD's own R14
++    // files show it is not one: 8 on a spline leader without a hook, 0 on a
++    // hooked text leader (see tests/leader_hookline.rs). The hook follows
++    // from the geometry in every version.
++    let mut flat = leader_ending_at(0.0);
++    flat.hookline_enabled = true;
++    assert!(!round_trip(DxfVersion::AC1014, flat).hookline_enabled);
+ 
+-    let mut clear = leader_ending_at(45.0);
+-    clear.hookline_enabled = false;
+-    clear.creation_type = LeaderCreationType::WithText;
+-    assert!(!round_trip(DxfVersion::AC1014, clear).hookline_enabled);
++    let mut steep = leader_ending_at(45.0);
++    steep.hookline_enabled = false;
++    steep.creation_type = LeaderCreationType::WithText;
++    assert!(round_trip(DxfVersion::AC1014, steep).hookline_enabled);
+ }
+ 
+ #[test]
+diff --git a/tests/leader_hookline.rs b/tests/leader_hookline.rs
+new file mode 100644
+index 0000000..80e0196
+--- /dev/null
++++ b/tests/leader_hookline.rs
+@@ -0,0 +1,210 @@
++//! The hook line of a LEADER: the short segment along the leader's
++//! horizontal direction that ends at its last vertex.
++//!
++//! DWG stores the leader's vertices without the point the hook starts at,
++//! and no flag for it; DXF writes that point as one more vertex when group
++//! 75 is 1. The model keeps the vertices as DWG has them, so a drawing reads
++//! the same from either format.
++
++use std::io::Cursor;
++
++use acadrust::entities::{EntityType, HooklineDirection, Leader, LeaderPathType};
++use acadrust::types::{DxfVersion, Vector3};
++use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
++
++fn read_dxf(text: &str) -> CadDocument {
++    DxfReader::from_reader(Cursor::new(text.as_bytes().to_vec()))
++        .expect("open dxf")
++        .read()
++        .expect("read dxf")
++}
++
++fn dxf_text(doc: &CadDocument) -> String {
++    String::from_utf8(DxfWriter::new(doc).write_to_vec().unwrap())
++        .unwrap()
++        .replace("\r\n", "\n")
++}
++
++/// A drawing whose `Standard` dimension style has arrows 2.5 long, with
++/// `entities` (DXF text) in its ENTITIES section.
++fn with_entities(entities: &str) -> CadDocument {
++    let mut base = CadDocument::new();
++    base.dim_styles.get_mut("Standard").unwrap().dimasz = 2.5;
++    base.dim_styles.get_mut("Standard").unwrap().dimscale = 1.0;
++    let text = dxf_text(&base);
++    let (head, tail) = text.split_once("ENTITIES\n").expect("entities section");
++    read_dxf(&format!("{head}ENTITIES\n{entities}{tail}"))
++}
++
++fn leader_of(document: &CadDocument) -> &Leader {
++    document
++        .entities()
++        .find_map(|entity| match entity {
++            EntityType::Leader(leader) => Some(leader),
++            _ => None,
++        })
++        .expect("leader")
++}
++
++/// A text leader as AutoCAD writes it to DXF: up to (10, 40), down to
++/// (30, 10), where a hook 2.5 long starts at (27.5, 10).
++const HOOKED: &str = "\
++  0\nLEADER\n  5\nFF\n100\nAcDbEntity\n  8\n0\n100\nAcDbLeader\n  3\nStandard\n\
++ 73\n0\n 74\n0\n 75\n1\n 40\n2.5\n 41\n8.0\n 76\n4\n\
++ 10\n0.0\n 20\n0.0\n 30\n0.0\n 10\n10.0\n 20\n40.0\n 30\n0.0\n\
++ 10\n27.5\n 20\n10.0\n 30\n0.0\n 10\n30.0\n 20\n10.0\n 30\n0.0\n";
++
++fn points(leader: &Leader) -> Vec<(f64, f64)> {
++    leader
++        .vertices
++        .iter()
++        .map(|point| ((point.x * 1e6).round() / 1e6, (point.y * 1e6).round() / 1e6))
++        .collect()
++}
++
++#[test]
++fn dxf_hook_vertex_is_not_one_of_the_leader_vertices() {
++    let document = with_entities(HOOKED);
++    let leader = leader_of(&document);
++    assert!(leader.hookline_enabled);
++    assert_eq!(leader.hookline_direction, HooklineDirection::Opposite);
++    assert_eq!(points(leader), [(0.0, 0.0), (10.0, 40.0), (30.0, 10.0)]);
++    // The hook starts one arrow before the end, on the side the leader
++    // comes from.
++    let start = leader.hookline_start(2.5).expect("a hook");
++    assert!((start.x - 27.5).abs() < 1e-9 && (start.y - 10.0).abs() < 1e-9);
++}
++
++#[test]
++fn dxf_writes_the_hook_vertex_back() {
++    let document = with_entities(HOOKED);
++    let text = dxf_text(&document);
++    let (_, rest) = text.split_once("\nLEADER").expect("the leader");
++    let record = rest.split("\n  0\n").next().unwrap_or(rest);
++    assert!(record.contains("\n 76\n     4\n"), "{record}");
++    assert!(record.contains("\n 10\n27.5\n 20\n10.0\n"), "{record}");
++    assert!(record.contains("\n 75\n     1\n"), "{record}");
++    // And reads back as it was.
++    let again = read_dxf(&text);
++    assert_eq!(points(leader_of(&again)), points(leader_of(&document)));
++    assert!(leader_of(&again).hookline_enabled);
++}
++
++#[test]
++fn dwg_and_dxf_give_the_same_leader() {
++    let document = with_entities(HOOKED);
++    let from_dxf = leader_of(&document).clone();
++    for version in [DxfVersion::AC1014, DxfVersion::AC1015, DxfVersion::AC1032] {
++        let mut out = CadDocument::with_version(version);
++        let mut leader = from_dxf.clone();
++        leader.common.handle = acadrust::Handle::NULL;
++        out.add_entity(EntityType::Leader(leader)).unwrap();
++        let bytes = DwgWriter::write_to_vec(&out).expect("write dwg");
++        let read = DwgReader::from_stream(Cursor::new(bytes))
++            .read()
++            .expect("read dwg");
++        let from_dwg = leader_of(&read);
++        assert_eq!(points(from_dwg), points(&from_dxf), "{version:?}");
++        assert_eq!(
++            from_dwg.hookline_enabled, from_dxf.hookline_enabled,
++            "{version:?}: the hook"
++        );
++        assert_eq!(
++            from_dwg.hookline_direction, from_dxf.hookline_direction,
++            "{version:?}: the hook direction"
++        );
++    }
++}
++
++#[test]
++fn r14_arrowhead_field_is_not_the_hook() {
++    // AutoCAD saves 8 in that field for a spline leader, which has no hook,
++    // and 0 for a hooked text leader. The field is kept as it is and the
++    // hook follows from the geometry, as in later versions.
++    let round_trip = |leader: Leader| {
++        let mut out = CadDocument::with_version(DxfVersion::AC1014);
++        out.add_entity(EntityType::Leader(leader)).unwrap();
++        let bytes = DwgWriter::write_to_vec(&out).expect("write dwg");
++        let read = DwgReader::from_stream(Cursor::new(bytes))
++            .read()
++            .expect("read dwg");
++        leader_of(&read).clone()
++    };
++    let mut spline = Leader::from_vertices(vec![
++        Vector3::new(0.0, 0.0, 0.0),
++        Vector3::new(10.0, 40.0, 0.0),
++        Vector3::new(30.0, 40.0, 0.0),
++    ]);
++    spline.path_type = LeaderPathType::Spline;
++    spline.arrowhead_type = 8;
++    let read = round_trip(spline);
++    assert_eq!(read.arrowhead_type, 8);
++    assert!(!read.hookline_enabled);
++
++    let hooked = Leader::from_vertices(vec![
++        Vector3::new(0.0, 0.0, 0.0),
++        Vector3::new(10.0, 40.0, 0.0),
++        Vector3::new(30.0, 10.0, 0.0),
++    ]);
++    let read = round_trip(hooked);
++    assert_eq!(read.arrowhead_type, 0);
++    assert!(read.hookline_enabled);
++}
++
++/// A leader of another writer: group 75 is 1 and the vertices are the
++/// leader's own, whose last segment happens to run along the horizontal
++/// direction for 12 units. That is no hook of an arrow's length (2.5), so
++/// its start is a vertex like the others.
++const HOOK_FLAG_ONLY: &str = "\
++  0\nLEADER\n  5\nFF\n100\nAcDbEntity\n  8\n0\n100\nAcDbLeader\n  3\nStandard\n\
++ 73\n0\n 74\n0\n 75\n1\n 40\n2.5\n 41\n8.0\n 76\n3\n\
++ 10\n0.0\n 20\n0.0\n 30\n0.0\n 10\n10.0\n 20\n10.0\n 30\n0.0\n\
++ 10\n22.0\n 20\n10.0\n 30\n0.0\n";
++
++#[test]
++fn only_a_segment_of_the_arrow_size_is_taken_for_the_hook() {
++    // AutoCAD's hook: one arrow long (DIMASZ times DIMSCALE), taken out.
++    let hooked = with_entities(HOOKED);
++    assert_eq!(points(leader_of(&hooked)), [(0.0, 0.0), (10.0, 40.0), (30.0, 10.0)]);
++    // A horizontal last segment of another length is the leader's own.
++    let flagged = with_entities(HOOK_FLAG_ONLY);
++    let leader = leader_of(&flagged);
++    assert!(leader.hookline_enabled);
++    assert_eq!(points(leader), [(0.0, 0.0), (10.0, 10.0), (22.0, 10.0)]);
++    // The size is the one in effect: the same file under a style whose
++    // arrows are 12 long has a hook there.
++    let overrides = "1001\nACAD\n1000\nDSTYLE\n1002\n{\n1070\n40\n1040\n4.8\n1002\n}\n";
++    let scaled = with_entities(&format!("{HOOK_FLAG_ONLY}{overrides}"));
++    assert_eq!(points(leader_of(&scaled)), [(0.0, 0.0), (22.0, 10.0)]);
++}
++
++#[test]
++fn hook_starts_on_the_side_the_last_segment_comes_from() {
++    let ending_at = |x: f64, y: f64| {
++        let mut leader = Leader::from_vertices(vec![
++            Vector3::new(0.0, 0.0, 0.0),
++            Vector3::new(10.0, 10.0, 0.0),
++            Vector3::new(x, y, 0.0),
++        ]);
++        leader.hookline_enabled = true;
++        leader
++    };
++    let start = |leader: &Leader| leader.hookline_start(2.0).map(|point| (point.x, point.y));
++    // Heading along the horizontal direction, and against it.
++    assert_eq!(start(&ending_at(30.0, 20.0)), Some((28.0, 20.0)));
++    assert_eq!(start(&ending_at(-10.0, 20.0)), Some((-8.0, 20.0)));
++    // Square to it, the flag decides.
++    let mut square = ending_at(10.0, 30.0);
++    square.hookline_direction = HooklineDirection::Opposite;
++    assert_eq!(start(&square), Some((8.0, 30.0)));
++    square.hookline_direction = HooklineDirection::Same;
++    assert_eq!(start(&square), Some((12.0, 30.0)));
++    // No hook: the flag is off, a spline, a size that is not positive.
++    let mut plain = ending_at(30.0, 20.0);
++    assert_eq!(plain.hookline_start(0.0), None);
++    plain.hookline_enabled = false;
++    assert_eq!(plain.hookline_start(2.0), None);
++    let mut spline = ending_at(30.0, 20.0);
++    spline.path_type = LeaderPathType::Spline;
++    assert_eq!(spline.hookline_start(2.0), None);
++}

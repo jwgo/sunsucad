@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hakan Seven <hakanseven8125@gmail.com>
+Date: Sat, 26 Dec 2026 19:53:45 +0900
+Subject: [PATCH] DXF: a table style row without a fill colour is read without
+ one
+
+63 = 257 says that the row has none; the low byte was read, red: the style of a DWG saved from such a DXF had it (283 = 0 hides it
+until the fill is turned on).
+
+Ported from acadrust 1cb3847e (#1786).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/io/dxf/reader/section_reader.rs |  2 +-
+ tests/dxf_tablestyle_row_borders.rs | 15 +++++++++++++++
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index 886f277..c4a7d60 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -22332,7 +22332,7 @@ impl<'a> SectionReader<'a> {
+                 }
+                 62 | 63 => {
+                     if let (Some(row), Some(v)) = (rows.last_mut(), pair.as_i16()) {
+-                        let color = Color::from_index(if v > 256 { v & 0xff } else { v });
++                        let color = Color::from_index(if v > 257 { v & 0xff } else { v });
+                         if pair.code == 62 {
+                             row.text_color = color;
+                         } else {
+diff --git a/tests/dxf_tablestyle_row_borders.rs b/tests/dxf_tablestyle_row_borders.rs
+index 2f31205..77b769f 100644
+--- a/tests/dxf_tablestyle_row_borders.rs
++++ b/tests/dxf_tablestyle_row_borders.rs
+@@ -8,6 +8,7 @@
+ use std::io::Cursor;
+ 
+ use acadrust::objects::{ObjectType, RowCellStyle, TableBorderType, TableStyle};
++use acadrust::types::Color;
+ use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfVersion, DxfWriter};
+ 
+ fn standard(doc: &CadDocument) -> &TableStyle {
+@@ -100,3 +101,17 @@ fn dxf_and_dwg_give_the_same_row_borders() {
+         rows(standard(&through_dwg(&doc)))
+     );
+ }
++
++#[test]
++fn a_row_without_a_fill_has_no_colour_for_it() {
++    let mut doc = drawing();
++    let style = doc.objects.values_mut().find_map(|object| match object {
++        ObjectType::TableStyle(style) => Some(style),
++        _ => None,
++    });
++    style.unwrap().data_row_style.fill_color = Color::None;
++    assert_eq!(
++        standard(&through_dxf(&doc)).data_row_style.fill_color,
++        Color::None
++    );
++}

@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:59:44 +0900
+Subject: [PATCH] A fit-point spline's end tangents count with their length
+
+They are the derivatives by its knots, as AutoCAD's own DXF of such a spline has it. They were taken as directions: a spline of
+two points 13 apart with uniform knots and a tangent 35 long had control points 4.4 away instead of 11.6.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/entities/spline.rs             |  8 +++-----
+ tests/spline_fit_tangent_length.rs | 32 ++++++++++++++++++++++++++++++
+ 2 files changed, 35 insertions(+), 5 deletions(-)
+ create mode 100644 tests/spline_fit_tangent_length.rs
+
+diff --git a/src/entities/spline.rs b/src/entities/spline.rs
+index 485566e..ed528e9 100644
+--- a/src/entities/spline.rs
++++ b/src/entities/spline.rs
+@@ -314,7 +314,8 @@ impl Spline {
+     /// The clamped cubic NURBS through the fit points of a fit-point spline:
+     /// knots at the fit parameters (chord, square-root chord or uniform, by
+     /// `knot_parameterization`), four times at each end. The two missing
+-    /// conditions are the start/end tangents when set, else a zero second
++    /// conditions are the start/end tangents when set, each the derivative by
++    /// these knots, length included, else a zero second
+     /// derivative at that end; a closed fit spline is treated the same, its
+     /// last fit point repeating the first. `None` when there is nothing to
+     /// interpolate or two consecutive fit points coincide.
+@@ -325,13 +326,11 @@ impl Spline {
+         }
+         let n = q.len() - 1;
+         let mut params = vec![0.0];
+-        let mut chord = 0.0;
+         for w in q.windows(2) {
+             let d = (w[1] - w[0]).length();
+             if d < 1e-12 {
+                 return None;
+             }
+-            chord += d;
+             let step = match self.knot_parameterization {
+                 1 => d.sqrt(),
+                 2 => 1.0,
+@@ -348,12 +347,11 @@ impl Spline {
+         // splines with thousands of points show up.
+         let row = |u: f64, d: usize| (0..m).map(|i| basis(&knots, i, 3, u, d)).collect::<Vec<_>>();
+         let unit = |i: usize| (0..m).map(|j| if j == i { 1.0 } else { 0.0 }).collect::<Vec<_>>();
+-        let speed = chord / (un - u0);
+         let end = |u: f64, tangent: Vector3| {
+             if tangent == Vector3::ZERO {
+                 (row(u, 2), Vector3::ZERO)
+             } else {
+-                (row(u, 1), tangent.normalize() * speed)
++                (row(u, 1), tangent)
+             }
+         };
+         // A closed fit spline without tangents closes smoothly, as AutoCAD draws it: the first
+diff --git a/tests/spline_fit_tangent_length.rs b/tests/spline_fit_tangent_length.rs
+new file mode 100644
+index 0000000..f7627bc
+--- /dev/null
++++ b/tests/spline_fit_tangent_length.rs
+@@ -0,0 +1,32 @@
++//! The end tangents a DWG keeps for a fit-point spline are the derivatives by its knots (which run over the chord, the
++//! sum of the pieces' square roots or the number of pieces), length included: AutoCAD's own DXF of such a spline has its
++//! second control point a third of the tangent from the first when it has two points and uniform knots.
++
++use acadrust::entities::{EntityType, Spline};
++use acadrust::types::{DxfVersion, Vector3};
++use acadrust::{CadDocument, DxfReader, DxfWriter};
++use std::io::Cursor;
++
++#[test]
++fn the_control_points_follow_the_tangents_length() {
++    let (a, b, t) = (Vector3::ZERO, Vector3::new(9.0, 0.0, 0.0), Vector3::new(3.0, 6.0, 0.0));
++    for (knots, length) in [(0, 9.0), (1, 3.0), (2, 1.0)] {
++        let mut spline = Spline::from_fit_points(vec![a, b]);
++        spline.knot_parameterization = knots;
++        spline.dwg_flags1 = 9;
++        (spline.begin_tangent, spline.end_tangent) = (t, t);
++        let mut doc = CadDocument::with_version(DxfVersion::AC1032);
++        doc.add_entity(EntityType::Spline(spline)).unwrap();
++        let bytes = DxfWriter::new(&doc).write_to_vec().unwrap();
++        let back = DxfReader::from_reader(Cursor::new(bytes)).unwrap().read().unwrap();
++        let control = back
++            .entities()
++            .find_map(|e| if let EntityType::Spline(s) = e { Some(s.control_points.clone()) } else { None })
++            .unwrap();
++        let expected = [a, a + t * (length / 3.0), b - t * (length / 3.0), b];
++        assert_eq!(control.len(), 4, "{knots}");
++        for (point, expected) in control.iter().zip(expected) {
++            assert!((*point - expected).length() < 1e-9, "knots {knots}: {control:?}");
++        }
++    }
++}

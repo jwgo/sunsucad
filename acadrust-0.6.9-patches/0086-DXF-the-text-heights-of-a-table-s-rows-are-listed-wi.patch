@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jwgo <12232500+jwgo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 19:45:07 +0900
+Subject: [PATCH] DXF: the text heights of a table's rows are listed with those
+ of the data rows first
+
+A DWG has the title's, the header's and the data's, AutoCAD's DXF of the same drawing the data's, the title's and the header's
+(sample_AC1021: 0.1425 0.1026 0.1026 and 0.1026 0.1425 0.1026). The data rows took the title's height.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/io/dxf/reader/section_reader.rs     | 12 +++++++++++-
+ src/io/dxf/writer/section_writer.rs     | 10 ++++++----
+ tests/table_older_record_from_modern.rs | 20 ++++++++++++++++++++
+ 3 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index 2b82477..886f277 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -20903,7 +20903,17 @@ impl<'a> SectionReader<'a> {
+                     if let (Some(style), Some(value)) =
+                         (table.legacy_style_override.as_mut(), pair.as_double())
+                     {
+-                        style.row_heights.push(value);
++                        // Those of the data rows (0x400000), the title (0x100000)
++                        // and the header (0x200000), which a DWG has last.
++                        let set = |bit: i32| style.flags & bit != 0;
++                        let title = usize::from(set(0x100000));
++                        let read = style.row_heights.len();
++                        let at = [(0x400000, 0), (0x100000, 0), (0x200000, title)]
++                            .into_iter()
++                            .filter(|(bit, _)| set(*bit))
++                            .nth(read)
++                            .map_or(read, |(_, at)| at.min(read));
++                        style.row_heights.insert(at, value);
+                     }
+                 }
+                 140 if in_value => {
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index c5cb338..c5c81bc 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -12286,12 +12286,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+                 index += 1;
+             }
+         }
+-        index = 0;
+-        for bit in [0x100000, 0x200000, 0x400000] {
++        // A DWG has the text heights of the title, the header and the data rows
++        // in that order, a DXF those of the data rows first.
++        let set = |bit: i32| usize::from(style_flags & bit != 0);
++        let (title, header) = (set(0x100000), set(0x200000));
++        for (bit, at) in [(0x400000, title + header), (0x100000, 0), (0x200000, title)] {
+             if style_flags & bit != 0 {
+                 self.writer
+-                    .write_double(140, style.row_heights.get(index).copied().unwrap_or(0.0))?;
+-                index += 1;
++                    .write_double(140, style.row_heights.get(at).copied().unwrap_or(0.0))?;
+             }
+         }
+ 
+diff --git a/tests/table_older_record_from_modern.rs b/tests/table_older_record_from_modern.rs
+index 3394ef3..bba7417 100644
+--- a/tests/table_older_record_from_modern.rs
++++ b/tests/table_older_record_from_modern.rs
+@@ -117,6 +117,26 @@ fn the_text_heights_of_the_rows_are_kept() {
+     }
+ }
+ 
++/// AutoCAD's DWG and DXF of one drawing have them in another order: the title's, the header's and the data's in the DWG,
++/// the data's first in the DXF (as the rows of a TABLESTYLE are).
++#[test]
++fn a_dxf_has_the_text_height_of_the_data_rows_first() {
++    for (kinds, listed) in [([1, 2, 3], vec![5.0, 3.0, 4.0]), ([2, 3, 3], vec![5.0, 4.0]), ([1, 3, 3], vec![5.0, 3.0])] {
++        let bytes = DxfWriter::new(&from_modern_dwg(kinds)).write_to_vec().unwrap();
++        let text = String::from_utf8_lossy(&bytes).into_owned();
++        let lines: Vec<&str> = text.lines().map(str::trim).collect();
++        let pairs: Vec<(&str, &str)> = lines.chunks_exact(2).map(|c| (c[0], c[1])).collect();
++        let table = pairs.iter().position(|p| *p == ("0", "ACAD_TABLE")).unwrap();
++        let heights: Vec<f64> = pairs[table + 1..]
++            .iter()
++            .take_while(|p| p.0 != "171")
++            .filter(|p| p.0 == "140")
++            .map(|p| p.1.parse().unwrap())
++            .collect();
++        assert_eq!(heights, listed, "{kinds:?}");
++    }
++}
++
+ #[test]
+ fn a_table_of_data_rows_has_no_title_and_no_header() {
+     for (form, table) in older_forms([3, 3, 3]) {

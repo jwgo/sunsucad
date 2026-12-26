@@ -1,0 +1,359 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adrian Savu <adrian.alex.savu@gmail.com>
+Date: Sat, 26 Dec 2026 17:53:46 +0900
+Subject: [PATCH] Tables: the own values of a table from a DWG of 2010 and
+ later reach a DXF and an older DWG
+
+Its margins, the text heights of its title, header and data rows, that it has no title or header, and the turn and scale in a
+cell were lost: the older record has them in other places. (Heights of 0.103, 0.142 and 0.103 of the table in sample_AC1032.dwg.)
+
+Ported from acadrust eec4fffd (#1843).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/entities/table.rs                   |  74 ++++++++-
+ src/io/dxf/writer/section_writer.rs     |   2 +
+ tests/table_older_record_from_modern.rs | 202 ++++++++++++++++++++++++
+ 3 files changed, 272 insertions(+), 6 deletions(-)
+ create mode 100644 tests/table_older_record_from_modern.rs
+
+diff --git a/src/entities/table.rs b/src/entities/table.rs
+index 5cd7047..55982ba 100644
+--- a/src/entities/table.rs
++++ b/src/entities/table.rs
+@@ -1259,8 +1259,10 @@ impl TableCell {
+         let style = (!legacy)
+             .then(|| self.legacy_override_style(cell_type, inherited))
+             .flatten();
++        let (rotation, block_scale, auto_fit) = self.legacy_placement();
+         if cell_type == self.cell_type
+             && value_handle == self.value_handle
++            && (rotation, block_scale, auto_fit) == (self.rotation, self.block_scale, self.auto_fit)
+             && (legacy || (style.is_none() && self.style.is_none()))
+         {
+             return std::borrow::Cow::Borrowed(self);
+@@ -1268,12 +1270,29 @@ impl TableCell {
+         let mut cell = self.clone();
+         cell.cell_type = cell_type;
+         cell.value_handle = value_handle;
++        (cell.rotation, cell.block_scale, cell.auto_fit) = (rotation, block_scale, auto_fit);
+         if !legacy {
+             cell.style = style;
+         }
+         std::borrow::Cow::Owned(cell)
+     }
+ 
++    /// The rotation, block scale and automatic fit of the cell, which an
++    /// R2010+ DWG has in its content. A cell with several has the usual ones in
++    /// AutoCAD's older record.
++    fn legacy_placement(&self) -> (f64, f64, bool) {
++        use CellStylePropertyFlags as P;
++        let only = (self.contents.len() == 1).then(|| &self.contents[0]);
++        let own = |property: P| only.filter(|c| c.sets(property));
++        (
++            own(P::ROTATION).map_or(self.rotation, |c| c.rotation),
++            own(P::BLOCK_SCALE).map_or(self.block_scale, |c| c.scale),
++            own(P::AUTO_SCALE).map_or(self.auto_fit, |c| {
++                P::from_bits_truncate(c.format_property_flags as u32).contains(P::AUTO_SCALE)
++            }),
++        )
++    }
++
+     /// The legacy cell type and value handle, from the contents.
+     fn legacy_value(&self) -> (CellType, Option<Handle>) {
+         if let Some(block) = self
+@@ -1815,6 +1834,12 @@ pub struct LegacyTableStyleOverride {
+ impl LegacyTableStyleOverride {
+     /// The bit of `flags` that says the record has a flow direction.
+     pub const FLOW_DIRECTION: i32 = 0x0004;
++    const TITLE_SUPPRESSED: i32 = 0x0001;
++    const HEADER_SUPPRESSED: i32 = 0x0002;
++    const HORIZONTAL_MARGIN: i32 = 0x0008;
++    const VERTICAL_MARGIN: i32 = 0x0010;
++    /// Of the title, header and data rows.
++    const TEXT_HEIGHTS: [i32; 3] = [0x10_0000, 0x20_0000, 0x40_0000];
+ }
+ 
+ /// Pre-R2010 border overrides. Values follow set-bit order from bit 0 through 17.
+@@ -2432,17 +2457,54 @@ impl Table {
+     }
+ 
+     /// The override record a DXF or a DWG before R2010 holds: the table's own,
+-    /// with the flow direction of the base cell style when only that has one.
++    /// and what it does not say from where an R2010+ DWG has it: the flow
++    /// direction and the margins in the base cell style, the missing title and
++    /// header in the kinds of the rows, their text heights in the row styles.
+     pub(crate) fn older_style_override(&self) -> Option<LegacyTableStyleOverride> {
+-        let mut style = self.legacy_style_override.clone();
+-        if style.as_ref().and_then(|s| s.flow_direction).is_none() {
++        use CellStylePropertyFlags as P;
++        use LegacyTableStyleOverride as Older;
++        // The style numbers of a title, a header and a data row.
++        const KINDS: [i32; 3] = [1, 2, 3];
++        let mut style = self.legacy_style_override.clone().unwrap_or_default();
++        if style.flow_direction.is_none() {
+             if let Some(direction) = self.own_flow_direction() {
+-                let style = style.get_or_insert_with(Default::default);
+                 style.flow_direction = Some(direction);
+-                style.flags |= LegacyTableStyleOverride::FLOW_DIRECTION;
++                style.flags |= Older::FLOW_DIRECTION;
+             }
+         }
+-        style
++        if let Some(base) = &self.base_style {
++            if style.horizontal_cell_margin.is_none() && base.sets(P::MARGIN_LEFT) {
++                style.horizontal_cell_margin = Some(base.margin_left);
++                style.flags |= Older::HORIZONTAL_MARGIN;
++            }
++            if style.vertical_cell_margin.is_none() && base.sets(P::MARGIN_TOP) {
++                style.vertical_cell_margin = Some(base.margin_top);
++                style.flags |= Older::VERTICAL_MARGIN;
++            }
++        }
++        let row_of = |kind: i32| self.rows.iter().find(|row| row.style_id == kind);
++        if KINDS.iter().any(|kind| row_of(*kind).is_some()) {
++            if style.title_suppressed.is_none() && row_of(KINDS[0]).is_none() {
++                style.title_suppressed = Some(true);
++                style.flags |= Older::TITLE_SUPPRESSED;
++            }
++            if style.header_suppressed.is_none() && row_of(KINDS[1]).is_none() {
++                style.header_suppressed = Some(true);
++                style.flags |= Older::HEADER_SUPPRESSED;
++            }
++        }
++        if style.row_heights.is_empty() {
++            for (kind, bit) in KINDS.into_iter().zip(Older::TEXT_HEIGHTS) {
++                let own = row_of(kind)
++                    .and_then(|row| row.style.as_ref())
++                    .filter(|own| !own.legacy_override_bits && own.sets(P::TEXT_HEIGHT));
++                if let Some(own) = own {
++                    style.row_heights.push(own.text_height);
++                    style.flags |= bit;
++                }
++            }
++        }
++        (style.flags != 0 || self.legacy_style_override.is_some()).then_some(style)
+     }
+ 
+     /// [`older_style_override`](Self::older_style_override), with the margins
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index fea59a2..c5cb338 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -12457,6 +12457,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             return Some(layout);
+         }
+         let mut cell = table.rows.get(row)?.cells.get(column)?.clone();
++        // An R2010+ DWG has the turn, scale and fit of a cell with its content.
++        (cell.rotation, cell.block_scale, cell.auto_fit) = (layout.rotation, layout.block_scale, layout.auto_fit);
+         cell.style = layout.into_owned().style;
+         let format = cell.contents.first().map_or(0, |c| c.format_override_flags);
+         if format & 3 != 0 {
+diff --git a/tests/table_older_record_from_modern.rs b/tests/table_older_record_from_modern.rs
+new file mode 100644
+index 0000000..3394ef3
+--- /dev/null
++++ b/tests/table_older_record_from_modern.rs
+@@ -0,0 +1,202 @@
++//! What a table of an R2010+ DWG has of its own must reach the older record, which a DXF of any version and a DWG
++//! before R2010 hold: the margins (in the table's base cell style), whether it has a title and a header (the kind of
++//! each row, its style number: 1, 2, 3 for data), the text heights of the three kinds of rows (in the rows' styles),
++//! and the turn of a cell's text and the scale and automatic fit of its block (in the cell's content).
++//!
++//! The values are those of tables AutoCAD 2025 saved as a DWG and as a DXF (`93 7340056`, `40 0.5`, `41 0.4`,
++//! `140 2.0` three times, `145 1.570796`, `174 1`, `144 1.109091`; `280 1`, `281 1` for data rows only).
++
++use acadrust::entities::table::{CellContent, CellStyle, CellStylePropertyFlags as P};
++use acadrust::entities::{EntityType, Table};
++use acadrust::tables::{BlockRecord, TextStyle};
++use acadrust::types::{DxfVersion, Vector3};
++use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
++use std::f64::consts::FRAC_PI_2;
++use std::io::Cursor;
++
++const SCALE: f64 = 1.109_090_909_090_909;
++
++fn heights(kinds: [i32; 3]) -> Table {
++    let mut table = Table::new(Vector3::new(10.0, 50.0, 0.0), 3, 2);
++    table.set_uniform_row_height(6.0);
++    table.set_uniform_column_width(20.0);
++    for (row, kind) in table.rows.iter_mut().zip(kinds) {
++        row.style_id = kind;
++        row.style = Some(CellStyle {
++            override_flags: P::TEXT_HEIGHT.bits() as i32,
++            text_height: 2.0 + f64::from(kind),
++            ..Default::default()
++        });
++    }
++    let margins = P::MARGIN_LEFT | P::MARGIN_TOP | P::MARGIN_RIGHT | P::MARGIN_BOTTOM;
++    table.base_style = Some(CellStyle {
++        override_flags: margins.bits() as i32,
++        margin_override_flags: 1,
++        margin_left: 0.5,
++        margin_top: 0.4,
++        margin_right: 0.5,
++        margin_bottom: 0.4,
++        ..Default::default()
++    });
++    table
++}
++
++/// A table as an AC1032 DWG holds it, saved to one and read again.
++fn from_modern_dwg(kinds: [i32; 3]) -> CadDocument {
++    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
++    let mut block = BlockRecord::new("Nut");
++    block.handle = doc.allocate_handle();
++    let nut = block.handle;
++    doc.block_records.add(block).unwrap();
++    let mut style = TextStyle::new("Roman");
++    style.handle = doc.allocate_handle();
++    let roman = style.handle;
++    doc.text_styles.add(style).unwrap();
++    let mut table = heights(kinds);
++    table.set_cell_text(2, 0, "turned");
++    let content = &mut table.rows[2].cells[0].contents[0];
++    content.rotation = FRAC_PI_2;
++    content.text_style_handle = Some(roman);
++    content.format_override_flags |= (P::ROTATION | P::TEXT_STYLE).bits() as i32;
++    let cell = &mut table.rows[2].cells[1];
++    *cell = acadrust::entities::TableCell::block(nut);
++    cell.contents[0] = CellContent {
++        scale: SCALE,
++        format_override_flags: (P::AUTO_SCALE | P::BLOCK_SCALE).bits() as i32,
++        format_property_flags: P::AUTO_SCALE.bits() as i32,
++        ..cell.contents[0].clone()
++    };
++    doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
++    through_dwg(&doc)
++}
++
++fn through_dwg(doc: &CadDocument) -> CadDocument {
++    let bytes = DwgWriter::write_to_vec(doc).unwrap();
++    DwgReader::from_stream(Cursor::new(bytes)).read().unwrap()
++}
++
++fn through_dxf(doc: &CadDocument) -> CadDocument {
++    let bytes = DxfWriter::new(doc).write_to_vec().unwrap();
++    DxfReader::from_reader(Cursor::new(bytes))
++        .unwrap()
++        .read()
++        .unwrap()
++}
++
++/// The table after a DXF, and after an R2007 DWG.
++fn older_forms(kinds: [i32; 3]) -> [(&'static str, Table); 2] {
++    let doc = from_modern_dwg(kinds);
++    let dxf = through_dxf(&doc);
++    let mut older = doc.clone();
++    older.version = DxfVersion::AC1021;
++    let dwg = through_dwg(&older);
++    [("DXF", dxf), ("R2007 DWG", dwg)].map(|(name, doc)| {
++        let table = doc.entities().find_map(|e| match e {
++            EntityType::Table(t) => Some((**t).clone()),
++            _ => None,
++        });
++        (name, table.expect("the table"))
++    })
++}
++
++#[test]
++fn the_tables_margins_are_kept() {
++    for (form, table) in older_forms([1, 2, 3]) {
++        let own = table.legacy_style_override.expect(form);
++        assert_eq!(own.horizontal_cell_margin, Some(0.5), "{form}");
++        assert_eq!(own.vertical_cell_margin, Some(0.4), "{form}");
++    }
++}
++
++#[test]
++fn the_text_heights_of_the_rows_are_kept() {
++    for (form, table) in older_forms([1, 2, 3]) {
++        let own = table.legacy_style_override.expect(form);
++        assert_eq!(own.flags & 0x70_0000, 0x70_0000, "{form}");
++        assert_eq!(own.row_heights, [3.0, 4.0, 5.0], "{form}");
++    }
++}
++
++#[test]
++fn a_table_of_data_rows_has_no_title_and_no_header() {
++    for (form, table) in older_forms([3, 3, 3]) {
++        let own = table.legacy_style_override.expect(form);
++        assert_eq!(own.flags & 3, 3, "{form}: title and header suppressed");
++        assert_eq!(own.row_heights, [5.0], "{form}");
++    }
++    for (form, table) in older_forms([1, 2, 3]) {
++        let flags = table.legacy_style_override.map_or(0, |own| own.flags);
++        assert_eq!(flags & 3, 0, "{form}: it has both");
++    }
++}
++
++#[test]
++fn a_cells_turn_is_kept() {
++    for (form, table) in older_forms([1, 2, 3]) {
++        let turn = table.rows[2].cells[0].rotation;
++        assert!((turn - FRAC_PI_2).abs() < 1e-9, "{form}: turned by {turn}");
++    }
++}
++
++/// `91` with bit 16, and `7` with the name.
++#[test]
++fn a_cells_text_style_is_named_in_a_dxf() {
++    let bytes = DxfWriter::new(&from_modern_dwg([1, 2, 3]))
++        .write_to_vec()
++        .unwrap();
++    let text = String::from_utf8(bytes).unwrap();
++    let lines: Vec<&str> = text.lines().map(str::trim).collect();
++    // not the class of that name in the CLASSES section
++    let table = lines
++        .windows(2)
++        .position(|pair| pair == ["100", "AcDbTable"])
++        .expect("the table's section");
++    let named = lines[table..]
++        .windows(2)
++        .take_while(|pair| pair[0] != "ENDSEC")
++        .any(|pair| pair[0] == "7" && pair[1] == "Roman");
++    assert!(named, "the cell's own text style is not named");
++}
++
++#[test]
++fn a_blocks_scale_and_fit_are_kept() {
++    for (form, table) in older_forms([1, 2, 3]) {
++        let cell = &table.rows[2].cells[1];
++        assert!(cell.auto_fit, "{form}: fitted to the cell");
++        let scale = cell.block_scale;
++        assert!((scale - SCALE).abs() < 1e-9, "{form}: scale {scale}");
++    }
++}
++
++/// A table that has nothing of its own gets no older record.
++#[test]
++fn a_plain_table_has_none() {
++    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
++    let table = Table::new(Vector3::ZERO, 2, 2);
++    doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
++    let back = through_dxf(&doc);
++    let own = back.entities().find_map(|e| match e {
++        EntityType::Table(t) => t.legacy_style_override.clone(),
++        _ => None,
++    });
++    assert_eq!(own.map_or(0, |own| own.flags), 0);
++}
++
++/// A cell with two blocks and a text (sample_AC1021 of ACadSharp): AutoCAD's older record of it has no fit and the scale 1.
++#[test]
++fn a_cell_with_several_contents_has_the_usual_scale() {
++    let mut doc = from_modern_dwg([1, 2, 3]);
++    let table = doc
++        .entities_mut()
++        .find_map(|e| match e {
++            EntityType::Table(t) => Some(t),
++            _ => None,
++        })
++        .unwrap();
++    let cell = &mut table.rows[2].cells[1];
++    assert_eq!(cell.legacy_layout().block_scale, SCALE);
++    let again = cell.contents[0].clone();
++    cell.contents.push(again);
++    let older = cell.legacy_layout();
++    assert_eq!((older.block_scale, older.auto_fit), (1.0, false));
++}

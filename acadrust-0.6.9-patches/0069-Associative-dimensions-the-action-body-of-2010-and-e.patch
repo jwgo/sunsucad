@@ -1,0 +1,414 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lipanconjured <lipanconjured@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:36:44 +0900
+Subject: [PATCH] Associative dimensions: the action body of 2010 and earlier
+ is read as it is stored
+
+Its layout changed in 2013, not in 2010, and the version comes first in both: the parts of a dimension's action body were
+taken for one another, in a DWG of every version.
+
+Ported from acadrust 12169002 (#953).
+---
+ .../object_reader/associative.rs              |   9 +-
+ .../object_writer/associative.rs              |  13 +-
+ .../dxf/reader/section_reader/associative.rs  |  46 +++--
+ .../dxf/writer/section_writer/associative.rs  |  16 +-
+ src/objects/associative.rs                    |  31 ++++
+ tests/assoc_annotation_body_layout.rs         | 172 ++++++++++++++++++
+ 6 files changed, 261 insertions(+), 26 deletions(-)
+ create mode 100644 tests/assoc_annotation_body_layout.rs
+
+diff --git a/src/io/dwg/dwg_stream_readers/object_reader/associative.rs b/src/io/dwg/dwg_stream_readers/object_reader/associative.rs
+index e650e3f..270122b 100644
+--- a/src/io/dwg/dwg_stream_readers/object_reader/associative.rs
++++ b/src/io/dwg/dwg_stream_readers/object_reader/associative.rs
+@@ -427,15 +427,20 @@ fn read_annotation_base(
+     version: DwgVersion,
+     dxf_version: DxfVersion,
+ ) -> AssocAnnotationBase {
+-    if version.r2010_plus() {
++    // The action body version comes first in both layouts. Before R2013 the
++    // parameter-based body follows it (the 2010 format included), from R2013
++    // the annotation's version and dependency.
++    let action_body = read_action_body(reader);
++    if version.r2013_plus(dxf_version) {
+         AssocAnnotationBase {
++            action_body,
+             version: reader.read_bit_short(),
+             dependency: handle(reader),
+             ..AssocAnnotationBase::default()
+         }
+     } else {
+         AssocAnnotationBase {
+-            action_body: read_action_body(reader),
++            action_body,
+             parameter_body: read_parameter_body(reader, version, dxf_version),
+             ..AssocAnnotationBase::default()
+         }
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/associative.rs b/src/io/dwg/dwg_stream_writers/object_writer/associative.rs
+index 59339f5..333d793 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/associative.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/associative.rs
+@@ -181,13 +181,16 @@ impl<'a> DwgObjectWriter<'a> {
+         }
+     }
+ 
++    /// The action body version, then before R2013 the parameter-based body
++    /// and from R2013 the annotation's version and dependency.
+     fn write_assoc_annotation_base(&mut self, value: &AssocAnnotationBase) {
+-        if self.version.r2010_plus() {
+-            self.writer.write_bit_short(value.version);
+-            self.write_assoc_handle(DwgReferenceType::HardPointer, value.dependency);
++        self.write_assoc_action_body(&value.action_body);
++        if self.version.r2013_plus(self.dxf_version) {
++            let (version, dependency) = value.later_fields();
++            self.writer.write_bit_short(version);
++            self.write_assoc_handle(DwgReferenceType::HardPointer, dependency);
+         } else {
+-            self.write_assoc_action_body(&value.action_body);
+-            self.write_assoc_parameter_body(&value.parameter_body);
++            self.write_assoc_parameter_body(&value.older_body());
+         }
+     }
+ 
+diff --git a/src/io/dxf/reader/section_reader/associative.rs b/src/io/dxf/reader/section_reader/associative.rs
+index 55190bc..3710490 100644
+--- a/src/io/dxf/reader/section_reader/associative.rs
++++ b/src/io/dxf/reader/section_reader/associative.rs
+@@ -7,6 +7,10 @@ use crate::types::{Handle, Vector2, Vector3};
+ 
+ use super::{parse_dxf_handle, SectionReader};
+ 
++/// The subclass of an action body that holds its action's parameters and
++/// values (the annotation action body's layout before R2013).
++const PARAM_BASED_BODY: &str = "AcDbAssocParamBasedActionBody";
++
+ #[derive(Default)]
+ struct AssocDxfRecord {
+     handle: Handle,
+@@ -817,7 +821,7 @@ fn read_action_param(record: &AssocDxfRecord) -> AssocActionParam {
+ }
+ 
+ fn read_parameter_body(record: &AssocDxfRecord) -> AssocParamBasedActionBody {
+-    let mut cursor = AssocCursor::new(record, "AcDbAssocParamBasedActionBody");
++    let mut cursor = AssocCursor::new(record, PARAM_BASED_BODY);
+     let version = cursor.i32(90);
+     let minor = cursor.i32(90);
+     let count = cursor.i32(90).max(0).min(100_000);
+@@ -847,6 +851,28 @@ fn read_parameter_body(record: &AssocDxfRecord) -> AssocParamBasedActionBody {
+     }
+ }
+ 
++/// An annotation action body's base: the action body version, then the
++/// parameter-based body (the layout before R2013) or the annotation's
++/// version and dependency (from R2013).
++fn read_annotation_base(record: &AssocDxfRecord) -> AssocAnnotationBase {
++    let action_body = AssocActionBody {
++        version: record.i32("AcDbAssocActionBody", 90, 0),
++    };
++    if record.sections.contains_key(PARAM_BASED_BODY) {
++        return AssocAnnotationBase {
++            action_body,
++            parameter_body: read_parameter_body(record),
++            ..AssocAnnotationBase::default()
++        };
++    }
++    AssocAnnotationBase {
++        action_body,
++        version: record.i16("AcDbAssocActionBody", 90, 1),
++        dependency: record.handle("AcDbAssocActionBody", 330, 0),
++        parameter_body: AssocParamBasedActionBody::default(),
++    }
++}
++
+ fn read_compound(record: &AssocDxfRecord) -> AssocCompoundActionParam {
+     let mut cursor = AssocCursor::new(record, "AcDbAssocCompoundActionParam");
+     let class_version = cursor.i16(90);
+@@ -1308,14 +1334,7 @@ impl<'a> SectionReader<'a> {
+                 }
+                 AssociativeData::AnnotationActionBody(AssocAnnotationActionBody {
+                     kind: AssocAnnotationKind::MLeader,
+-                    annotation: AssocAnnotationBase {
+-                        action_body: AssocActionBody {
+-                            version: record.i32("AcDbAssocActionBody", 90, 0),
+-                        },
+-                        version: record.i16("AcDbAssocActionBody", 90, 1),
+-                        dependency: record.handle("AcDbAssocActionBody", 330, 0),
+-                        parameter_body: AssocParamBasedActionBody::default(),
+-                    },
++                    annotation: read_annotation_base(&record),
+                     class_version: record.i32("AcDbAssocMLeaderActionBody", 90, 0),
+                     actions,
+                     ..AssocAnnotationActionBody::default()
+@@ -1345,14 +1364,7 @@ impl<'a> SectionReader<'a> {
+                 };
+                 AssociativeData::AnnotationActionBody(AssocAnnotationActionBody {
+                     kind,
+-                    annotation: AssocAnnotationBase {
+-                        action_body: AssocActionBody {
+-                            version: record.i32("AcDbAssocActionBody", 90, 0),
+-                        },
+-                        version: record.i16("AcDbAssocActionBody", 90, 1),
+-                        dependency: record.handle("AcDbAssocActionBody", 330, 0),
+-                        parameter_body: AssocParamBasedActionBody::default(),
+-                    },
++                    annotation: read_annotation_base(&record),
+                     class_version: record.i32(section, 90, 0),
+                     read_node: record.handle(section, 330, 0),
+                     dimension_node: record.handle(section, 330, 1),
+diff --git a/src/io/dxf/writer/section_writer/associative.rs b/src/io/dxf/writer/section_writer/associative.rs
+index 2fa2668..6cfe544 100644
+--- a/src/io/dxf/writer/section_writer/associative.rs
++++ b/src/io/dxf/writer/section_writer/associative.rs
+@@ -482,6 +482,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         {
+             return Ok(());
+         }
++        self.write_assoc_parameter_subclass(value)
++    }
++
++    /// The `AcDbAssocParamBasedActionBody` subclass, however empty.
++    fn write_assoc_parameter_subclass(&mut self, value: &AssocParamBasedActionBody) -> Result<()> {
+         self.writer
+             .write_subclass("AcDbAssocParamBasedActionBody")?;
+         self.writer.write_i32(90, value.version)?;
+@@ -571,10 +576,17 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         Ok(())
+     }
+ 
++    /// The action body version, then before R2013 the parameter-based body
++    /// (its subclass always, however empty) and from R2013 the annotation's
++    /// version and dependency.
+     fn write_assoc_annotation_base(&mut self, value: &AssocAnnotationBase) -> Result<()> {
+         self.write_assoc_action_body(&value.action_body)?;
+-        self.writer.write_i16(90, value.version)?;
+-        self.writer.write_handle(330, value.dependency)?;
++        if self.dxf_version < crate::types::DxfVersion::AC1027 {
++            return self.write_assoc_parameter_subclass(&value.older_body());
++        }
++        let (version, dependency) = value.later_fields();
++        self.writer.write_i16(90, version)?;
++        self.writer.write_handle(330, dependency)?;
+         Ok(())
+     }
+ 
+diff --git a/src/objects/associative.rs b/src/objects/associative.rs
+index 03fdbee..f83f8bd 100644
+--- a/src/objects/associative.rs
++++ b/src/objects/associative.rs
+@@ -834,6 +834,37 @@ pub struct AssocAnnotationBase {
+     pub dependency: Handle,
+ }
+ 
++impl AssocAnnotationBase {
++    /// The annotation's version and dependency in the layout from R2013
++    /// (after the action body version): as read, or, for a body read in the
++    /// older layout, the empty-value marker and dependency its parameter-based
++    /// body holds in their place.
++    pub(crate) fn later_fields(&self) -> (i16, Handle) {
++        let older = &self.parameter_body;
++        if self.version == 0
++            && self.dependency.is_null()
++            && *older != AssocParamBasedActionBody::default()
++        {
++            return (older.empty_value_marker as i16, older.dependency);
++        }
++        (self.version, self.dependency)
++    }
++
++    /// The parameter-based body in the layout before R2013: as read, or, for
++    /// a body read in the later layout, one holding only its version and
++    /// dependency.
++    pub(crate) fn older_body(&self) -> std::borrow::Cow<'_, AssocParamBasedActionBody> {
++        if self.parameter_body != AssocParamBasedActionBody::default() {
++            return std::borrow::Cow::Borrowed(&self.parameter_body);
++        }
++        std::borrow::Cow::Owned(AssocParamBasedActionBody {
++            empty_value_marker: i32::from(self.version),
++            dependency: self.dependency,
++            ..AssocParamBasedActionBody::default()
++        })
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+ #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+ pub enum AssocAnnotationKind {
+diff --git a/tests/assoc_annotation_body_layout.rs b/tests/assoc_annotation_body_layout.rs
+new file mode 100644
+index 0000000..3f773f1
+--- /dev/null
++++ b/tests/assoc_annotation_body_layout.rs
+@@ -0,0 +1,172 @@
++//! An associative annotation action body (dimension or multileader) starts
++//! with its action body version in both layouts. Before R2013 the
++//! `AcDbAssocParamBasedActionBody` follows (the action's parameters, an
++//! empty-value marker and a dependency); from R2013 the annotation's version
++//! and dependency follow. In DWG the 2010 format still holds the older
++//! layout, and a DXF before R2013 holds the parameter-based subclass.
++
++use std::io::Cursor;
++
++use acadrust::objects::{
++    AssocActionBody, AssocAnnotationActionBody, AssocAnnotationBase, AssocAnnotationKind,
++    AssocParamBasedActionBody, AssociativeData, AssociativeObject, ObjectType,
++};
++use acadrust::types::Handle;
++use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfVersion, DxfWriter};
++
++const DXF_NAME: &str = "ACDBASSOCALIGNEDDIMACTIONBODY";
++const CLASS: &str = "AcDbAssocAlignedDimActionBody";
++/// The action body versions of the two layouts.
++const OLDER_VERSION: i32 = 1;
++const LATER_VERSION: i32 = 2;
++/// The versions that hold the older layout, and those that hold the later one.
++const OLDER: [DxfVersion; 3] = [DxfVersion::AC1015, DxfVersion::AC1018, DxfVersion::AC1024];
++const LATER: [DxfVersion; 2] = [DxfVersion::AC1027, DxfVersion::AC1032];
++
++/// A body's base made from the handles of a parameter and a dependency.
++type Base = fn(Handle, Handle) -> AssocAnnotationBase;
++
++/// A document at `version` holding one aligned dimension action body with
++/// the base `base` gives, its handles naming objects the document has.
++fn document(version: DxfVersion, base: Base) -> (CadDocument, Handle) {
++    let mut doc = CadDocument::with_version(version);
++    let mut held: Vec<Handle> = doc.objects.keys().copied().collect();
++    held.sort();
++    let (param, dependency) = (held[0], held[1]);
++    let mut object = AssociativeObject::new(DXF_NAME, CLASS);
++    object.handle = doc.allocate_handle();
++    object.data = AssociativeData::AnnotationActionBody(AssocAnnotationActionBody {
++        kind: AssocAnnotationKind::AlignedDimension,
++        annotation: base(param, dependency),
++        dimension_node: param,
++        ..AssocAnnotationActionBody::default()
++    });
++    let handle = object.handle;
++    doc.objects.insert(handle, ObjectType::Associative(object));
++    doc.classes.update_defaults();
++    (doc, handle)
++}
++
++/// The older layout: body version 1 and a parameter-based body naming one
++/// parameter and a dependency.
++fn older(param: Handle, dependency: Handle) -> AssocAnnotationBase {
++    AssocAnnotationBase {
++        action_body: AssocActionBody {
++            version: OLDER_VERSION,
++        },
++        parameter_body: AssocParamBasedActionBody {
++            dependencies: vec![param],
++            dependency,
++            ..AssocParamBasedActionBody::default()
++        },
++        ..AssocAnnotationBase::default()
++    }
++}
++
++/// The later layout: body version 2, annotation version 0 and a dependency.
++fn later(_: Handle, dependency: Handle) -> AssocAnnotationBase {
++    AssocAnnotationBase {
++        action_body: AssocActionBody {
++            version: LATER_VERSION,
++        },
++        dependency,
++        ..AssocAnnotationBase::default()
++    }
++}
++
++fn body(doc: &CadDocument, handle: Handle) -> AssocAnnotationActionBody {
++    match doc.objects.get(&handle) {
++        Some(ObjectType::Associative(object)) => match &object.data {
++            AssociativeData::AnnotationActionBody(body) => body.clone(),
++            other => panic!("not an annotation action body: {other:?}"),
++        },
++        other => panic!("no associative object at {handle:?}: {other:?}"),
++    }
++}
++
++fn dwg_roundtrip(doc: &CadDocument) -> CadDocument {
++    let bytes = DwgWriter::write_to_vec(doc).expect("DWG write");
++    DwgReader::from_stream(Cursor::new(bytes))
++        .read()
++        .expect("DWG read")
++}
++
++fn dxf(doc: &CadDocument) -> String {
++    String::from_utf8(DxfWriter::new(doc).write_to_vec().expect("DXF write")).expect("ASCII DXF")
++}
++
++fn dxf_roundtrip(doc: &CadDocument) -> CadDocument {
++    DxfReader::from_reader(Cursor::new(dxf(doc).into_bytes()))
++        .expect("DXF open")
++        .read()
++        .expect("DXF read")
++}
++
++fn cases() -> impl Iterator<Item = (DxfVersion, Base)> {
++    OLDER
++        .into_iter()
++        .map(|version| (version, older as Base))
++        .chain(LATER.into_iter().map(|version| (version, later as Base)))
++}
++
++#[test]
++fn annotation_body_reads_back_whole_from_dwg() {
++    for (version, base) in cases() {
++        let (doc, handle) = document(version, base);
++        let read = dwg_roundtrip(&doc);
++        assert_eq!(body(&read, handle), body(&doc, handle), "{version:?}");
++    }
++}
++
++#[test]
++fn annotation_body_reads_back_whole_from_dxf() {
++    for (version, base) in cases() {
++        let (doc, handle) = document(version, base);
++        let read = dxf_roundtrip(&doc);
++        assert_eq!(body(&read, handle), body(&doc, handle), "{version:?}");
++    }
++}
++
++#[test]
++fn an_older_dxf_holds_the_parameter_based_body() {
++    for version in OLDER {
++        let (doc, _) = document(version, older);
++        assert!(
++            dxf(&doc).contains("AcDbAssocParamBasedActionBody"),
++            "{version:?}"
++        );
++    }
++}
++
++#[test]
++fn a_later_dxf_has_no_parameter_based_body() {
++    for version in LATER {
++        let (doc, _) = document(version, later);
++        assert!(
++            !dxf(&doc).contains("AcDbAssocParamBasedActionBody"),
++            "{version:?}"
++        );
++    }
++}
++
++#[test]
++fn a_body_written_in_the_other_layout_keeps_its_version_and_dependency() {
++    // An older body written to a 2018 DWG.
++    let (mut doc, handle) = document(DxfVersion::AC1015, older);
++    let dependency = body(&doc, handle).annotation.parameter_body.dependency;
++    doc.version = DxfVersion::AC1032;
++    let back = body(&dwg_roundtrip(&doc), handle).annotation;
++    assert_eq!(
++        (back.action_body.version, back.version, back.dependency),
++        (OLDER_VERSION, 0, dependency),
++        "2018 DWG"
++    );
++
++    // A later body written to a 2000 DXF.
++    let (mut doc, handle) = document(DxfVersion::AC1032, later);
++    let dependency = body(&doc, handle).annotation.dependency;
++    doc.version = DxfVersion::AC1015;
++    let back = body(&dxf_roundtrip(&doc), handle).annotation;
++    assert_eq!(back.action_body.version, LATER_VERSION, "2000 DXF");
++    assert_eq!(back.parameter_body.dependency, dependency, "2000 DXF");
++}

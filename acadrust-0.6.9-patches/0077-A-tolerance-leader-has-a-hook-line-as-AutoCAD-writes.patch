@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adrian Savu <adrian.alex.savu@gmail.com>
+Date: Sat, 26 Dec 2026 13:10:30 +0900
+Subject: [PATCH] A tolerance leader has a hook line, as AutoCAD writes it
+
+A leader to a tolerance hooks like one to a text: AutoCAD's own DXF of a drawing has the vertex and its DWG has not.
+
+Ported from acadrust 5f8b1d73 (#1124).
+---
+ src/entities/leader.rs | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/src/entities/leader.rs b/src/entities/leader.rs
+index 98743e4..52cb0b0 100644
+--- a/src/entities/leader.rs
++++ b/src/entities/leader.rs
+@@ -403,14 +403,17 @@ impl Leader {
+ 
+     /// Whether AutoCAD draws a hook that is not stored in the vertices.
+     ///
+-    /// The record has no hook flag after R14. A straight text leader gets a
++    /// The record has no hook flag after R14. A straight text or tolerance
++    /// leader (a tolerance hooks like a text, as AutoCAD writes it) gets a
+     /// hook when the last segment's smaller angle to `horizontal_direction`
+-    /// is greater than 15°. A spline, a non-text annotation, or fewer than
++    /// is greater than 15°. A spline, a block or no annotation, or fewer than
+     /// two vertices has no hook. The hook segment itself is not one of the
+     /// stored vertices.
+     pub(crate) fn derived_hookline_enabled(&self) -> bool {
+-        if self.creation_type != LeaderCreationType::WithText
+-            || self.path_type != LeaderPathType::StraightLine
++        if !matches!(
++            self.creation_type,
++            LeaderCreationType::WithText | LeaderCreationType::WithTolerance
++        ) || self.path_type != LeaderPathType::StraightLine
+             || self.vertices.len() < 2
+         {
+             return false;
+@@ -711,6 +714,16 @@ mod tests {
+         assert!(across_axis.derived_hookline_enabled());
+     }
+ 
++    #[test]
++    fn r2000_tolerance_leader_hooks_like_a_text_leader() {
++        let mut tolerance = at_degrees(45.0);
++        tolerance.creation_type = LeaderCreationType::WithTolerance;
++        assert!(tolerance.derived_hookline_enabled());
++        let mut flat = at_degrees(10.0);
++        flat.creation_type = LeaderCreationType::WithTolerance;
++        assert!(!flat.derived_hookline_enabled());
++    }
++
+     #[test]
+     fn r2000_hook_requires_a_straight_text_leader() {
+         let mut spline = at_degrees(45.0);

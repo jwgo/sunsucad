@@ -1,0 +1,313 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adrian Savu <adrian.alex.savu@gmail.com>
+Date: Sat, 26 Dec 2026 12:36:39 +0900
+Subject: [PATCH] A table's own flow direction is taken from its base style
+
+From 2010 on a DWG holds it there and not in the override record a DXF has: a table whose rows go up lost that as a DXF
+and as an older DWG. The way back is new here: the direction a DXF gives goes into the base style of a 2010 DWG.
+
+Ported from acadrust b28ae2ac (#1801).
+---
+ src/entities/table.rs                         | 73 ++++++++++++++
+ .../object_writer/entities.rs                 |  7 +-
+ src/io/dxf/writer/section_writer.rs           | 45 +++------
+ tests/table_own_direction_modern.rs           | 96 +++++++++++++++++++
+ 4 files changed, 188 insertions(+), 33 deletions(-)
+ create mode 100644 tests/table_own_direction_modern.rs
+
+diff --git a/src/entities/table.rs b/src/entities/table.rs
+index 85b32da..5cd7047 100644
+--- a/src/entities/table.rs
++++ b/src/entities/table.rs
+@@ -1812,6 +1812,11 @@ pub struct LegacyTableStyleOverride {
+     pub row_heights: Vec<f64>,
+ }
+ 
++impl LegacyTableStyleOverride {
++    /// The bit of `flags` that says the record has a flow direction.
++    pub const FLOW_DIRECTION: i32 = 0x0004;
++}
++
+ /// Pre-R2010 border overrides. Values follow set-bit order from bit 0 through 17.
+ #[derive(Debug, Clone, PartialEq)]
+ #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+@@ -2409,6 +2414,74 @@ impl Table {
+         self.rows.iter().map(|r| r.height).sum()
+     }
+ 
++    /// The table's own flow direction (DXF 70: 0 down, 1 up), which goes
++    /// before its table style's: that of the older override record, else that
++    /// of the base cell style, where an R2010+ DWG keeps it. `None` when the
++    /// table has none of its own.
++    pub fn own_flow_direction(&self) -> Option<i16> {
++        let up = CellStylePropertyFlags::FLOW_DIRECTION_BOTTOM_TO_TOP;
++        self.legacy_style_override
++            .as_ref()
++            .and_then(|style| style.flow_direction)
++            .or_else(|| {
++                self.base_style
++                    .as_ref()
++                    .filter(|style| style.override_flags & up.bits() as i32 != 0)
++                    .map(|style| style.property_flags.contains(up) as i16)
++            })
++    }
++
++    /// The override record a DXF or a DWG before R2010 holds: the table's own,
++    /// with the flow direction of the base cell style when only that has one.
++    pub(crate) fn older_style_override(&self) -> Option<LegacyTableStyleOverride> {
++        let mut style = self.legacy_style_override.clone();
++        if style.as_ref().and_then(|s| s.flow_direction).is_none() {
++            if let Some(direction) = self.own_flow_direction() {
++                let style = style.get_or_insert_with(Default::default);
++                style.flow_direction = Some(direction);
++                style.flags |= LegacyTableStyleOverride::FLOW_DIRECTION;
++            }
++        }
++        style
++    }
++
++    /// [`older_style_override`](Self::older_style_override), with the margins
++    /// an R2010+ DWG holds cell by cell, which are the table's own.
++    pub(crate) fn dxf_style_override(&self) -> Option<LegacyTableStyleOverride> {
++        let mut style = self.older_style_override();
++        if self.legacy_style_override.is_none() {
++            if let Some((horizontal, vertical)) = self.common_cell_margins() {
++                let style = style.get_or_insert_with(Default::default);
++                style.horizontal_cell_margin = Some(horizontal);
++                style.vertical_cell_margin = Some(vertical);
++                style.flags |= 0x08 | 0x10;
++            }
++        }
++        style
++    }
++
++    /// The table with the flow direction of its older override record in its
++    /// base cell style, where an R2010+ DWG has it.
++    pub(crate) fn with_base_direction(&self) -> std::borrow::Cow<'_, Table> {
++        let up = CellStylePropertyFlags::FLOW_DIRECTION_BOTTOM_TO_TOP;
++        let legacy = self.legacy_style_override.as_ref().and_then(|style| style.flow_direction);
++        let Some(direction) = legacy else { return std::borrow::Cow::Borrowed(self) };
++        let mut table = self.clone();
++        let style = table.base_style.get_or_insert_with(Default::default);
++        style.override_flags |= up.bits() as i32;
++        style.property_flags.set(up, direction == 1);
++        std::borrow::Cow::Owned(table)
++    }
++
++    /// Whether the rows flow bottom to top (flow direction `Up`, DXF 70 = 1),
++    /// as the table's own override says: the insertion point is then the
++    /// bottom-left corner and the rows go up. Without an override the rows
++    /// flow down from the top-left corner, the default; the table style's
++    /// direction is resolved by the caller that has the document.
++    pub fn rows_flow_up(&self) -> bool {
++        self.own_flow_direction() == Some(1)
++    }
++
+     /// Adds a new row at the end.
+     pub fn add_row(&mut self) -> &mut TableRow {
+         let num_cols = self.columns.len();
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index 05dad74..8c92a07 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -4059,7 +4059,7 @@ impl<'a> DwgObjectWriter<'a> {
+                 self.writer
+                     .write_bit(e.dwg_r2010_unknown_bit.unwrap_or(true));
+             }
+-            self.write_table_content(&e.with_cell_margins());
++            self.write_table_content(&e.with_cell_margins().with_base_direction());
+             self.writer.write_bit_short(e.dwg_unknown_short);
+             self.writer.write_3bit_double(e.horizontal_direction);
+             let has_break_data =
+@@ -4106,8 +4106,9 @@ impl<'a> DwgObjectWriter<'a> {
+                     }
+                 }
+             }
+-            self.writer.write_bit(e.legacy_style_override.is_some());
+-            if let Some(value) = &e.legacy_style_override {
++            let style_override = e.older_style_override();
++            self.writer.write_bit(style_override.is_some());
++            if let Some(value) = &style_override {
+                 self.write_legacy_table_style_override(value);
+             }
+             self.writer.write_bit(e.legacy_border_colors.is_some());
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index 0d711f8..0f387e0 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -12143,11 +12143,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         Ok(())
+     }
+ 
+-    fn legacy_table_override_flags(table: &table::Table) -> (i32, i32, i32, i32) {
++    fn legacy_table_override_flags(
++        table: &table::Table,
++        style: Option<&table::LegacyTableStyleOverride>,
++    ) -> (i32, i32, i32, i32) {
+         (
+-            table
+-                .legacy_style_override
+-                .as_ref()
++            style
+                 .map(|value| value.flags)
+                 .unwrap_or(table.override_flag as i32),
+             table
+@@ -12171,13 +12172,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+     fn write_legacy_table_override_values_dxf(
+         &mut self,
+         table: &table::Table,
++        style: Option<&table::LegacyTableStyleOverride>,
+         flags: (i32, i32, i32, i32),
+     ) -> Result<()> {
+         let default_style = table::LegacyTableStyleOverride::default();
+-        let style = table
+-            .legacy_style_override
+-            .as_ref()
+-            .unwrap_or(&default_style);
++        let style = style.unwrap_or(&default_style);
+         let style_flags = flags.0;
+         if style_flags & 0x0001 != 0 {
+             self.writer
+@@ -12374,32 +12373,18 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         // Number of columns
+         self.writer.write_i32(92, table.columns.len() as i32)?;
+ 
+-        // The margins an R2010+ DWG holds cell by cell are the table's own.
+-        let margins = table
+-            .legacy_style_override
+-            .is_none()
+-            .then(|| table.common_cell_margins())
+-            .flatten()
+-            .map(|(horizontal, vertical)| {
+-                let mut own = table::Table::new(table.insertion_point, 0, 0);
+-                own.legacy_border_colors = table.legacy_border_colors.clone();
+-                own.legacy_border_line_weights = table.legacy_border_line_weights.clone();
+-                own.legacy_border_visibility = table.legacy_border_visibility.clone();
+-                own.legacy_style_override = Some(table::LegacyTableStyleOverride {
+-                    flags: 0x08 | 0x10,
+-                    horizontal_cell_margin: Some(horizontal),
+-                    vertical_cell_margin: Some(vertical),
+-                    ..Default::default()
+-                });
+-                own
+-            });
+-        let head = margins.as_ref().unwrap_or(table);
+-        let override_flags = Self::legacy_table_override_flags(head);
++        let style_override = table.dxf_style_override();
++        let override_flags =
++            Self::legacy_table_override_flags(table, style_override.as_ref());
+         self.writer.write_i32(93, override_flags.0)?;
+         self.writer.write_i32(94, override_flags.1)?;
+         self.writer.write_i32(95, override_flags.2)?;
+         self.writer.write_i32(96, override_flags.3)?;
+-        self.write_legacy_table_override_values_dxf(head, override_flags)?;
++        self.write_legacy_table_override_values_dxf(
++            table,
++            style_override.as_ref(),
++            override_flags,
++        )?;
+ 
+         // Row heights
+         for row in &table.rows {
+diff --git a/tests/table_own_direction_modern.rs b/tests/table_own_direction_modern.rs
+new file mode 100644
+index 0000000..427118a
+--- /dev/null
++++ b/tests/table_own_direction_modern.rs
+@@ -0,0 +1,96 @@
++//! A table's own flow direction ("Up" in the palette, `FlowDirection` of the
++//! table). From R2010 on a DWG keeps it in the table's base cell style: the
++//! direction bit of its property flags, with the same bit of its override
++//! flags. The older override record, which a DXF writes as group 70 under
++//! flag 4 of group 93, is not there.
++
++use std::io::Cursor;
++
++use acadrust::entities::table::{CellStyle, CellStylePropertyFlags};
++use acadrust::entities::{EntityType, Table};
++use acadrust::types::{DxfVersion, Vector3};
++use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
++
++/// A table of three rows, turned as AutoCAD 2025 saves one in an AC1032 DWG.
++fn turned() -> Table {
++    let direction = CellStylePropertyFlags::FLOW_DIRECTION_BOTTOM_TO_TOP;
++    let mut table = Table::new(Vector3::new(10.0, 50.0, 0.0), 3, 2);
++    table.set_uniform_row_height(4.0);
++    table.set_uniform_column_width(20.0);
++    table.set_cell_text(0, 0, "Title");
++    table.base_style = Some(CellStyle {
++        property_flags: direction,
++        override_flags: direction.bits() as i32,
++        ..Default::default()
++    });
++    table
++}
++
++fn document(version: DxfVersion) -> CadDocument {
++    let mut doc = CadDocument::with_version(version);
++    doc.add_entity(EntityType::Table(Box::new(turned()))).unwrap();
++    doc
++}
++
++fn table(doc: &CadDocument) -> &Table {
++    doc.entities()
++        .find_map(|entity| match entity {
++            EntityType::Table(table) => Some(table.as_ref()),
++            _ => None,
++        })
++        .expect("table")
++}
++
++fn through_dwg(doc: &CadDocument) -> CadDocument {
++    let bytes = DwgWriter::write_to_vec(doc).unwrap();
++    DwgReader::from_stream(Cursor::new(bytes)).read().unwrap()
++}
++
++#[test]
++fn a_table_turned_in_its_base_style_flows_up() {
++    let table = turned();
++    assert!(table.rows_flow_up());
++}
++
++#[test]
++fn a_turned_table_read_from_a_modern_dwg_flows_up() {
++    let back = through_dwg(&document(DxfVersion::AC1032));
++    assert!(table(&back).rows_flow_up());
++}
++
++#[test]
++fn a_turned_table_keeps_its_direction_in_dxf() {
++    let doc = through_dwg(&document(DxfVersion::AC1032));
++    let bytes = DxfWriter::new(&doc).write_to_vec().unwrap();
++    let back = DxfReader::from_reader(Cursor::new(bytes))
++        .unwrap()
++        .read()
++        .unwrap();
++    let own = table(&back).legacy_style_override.as_ref();
++    assert_eq!(own.and_then(|own| own.flow_direction), Some(1));
++    assert!(table(&back).rows_flow_up());
++}
++
++#[test]
++fn a_turned_table_keeps_its_direction_in_an_older_dwg() {
++    let mut doc = through_dwg(&document(DxfVersion::AC1032));
++    doc.version = DxfVersion::AC1021;
++    assert!(table(&through_dwg(&doc)).rows_flow_up());
++}
++
++#[test]
++fn a_table_without_its_own_direction_flows_down() {
++    let mut table = turned();
++    table.base_style = Some(CellStyle::default());
++    assert!(!table.rows_flow_up());
++}
++
++/// A drawing opened as a DXF and saved as a DWG of 2010 or later.
++#[test]
++fn a_turned_table_read_from_dxf_keeps_its_direction_in_a_modern_dwg() {
++    for version in [DxfVersion::AC1024, DxfVersion::AC1032] {
++        let bytes = DxfWriter::new(&document(version)).write_to_vec().unwrap();
++        let read = DxfReader::from_reader(Cursor::new(bytes)).unwrap().read().unwrap();
++        assert!(table(&through_dwg(&read)).rows_flow_up(), "{version:?}");
++    }
++}

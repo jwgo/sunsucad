@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adrian Savu <adrian.alex.savu@gmail.com>
+Date: Sat, 26 Dec 2026 17:49:32 +0900
+Subject: [PATCH] DWG 2018: a framed MTEXT keeps its scale, one with the window
+ colour its columns
+
+The file header gives the maintenance version by which AutoCAD decides whether a frame without a fill has a scale, colour and
+transparency. It was 0, so a frame was written without them. A window colour alone was written with them, which the
+reader does not expect: the columns after it were lost.
+
+Ported from acadrust 393f5f82 (#1824), with the window colour alone of 51b9a8c4 (#1867).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ .../object_writer/entities.rs                 |  14 +-
+ src/io/dwg/file_headers/file_header_ac18.rs   |  14 +-
+ tests/issue142.rs                             |  14 +-
+ tests/mtext_frame_only_fill_properties.rs     | 134 ++++++++++++++++++
+ tests/roundtrip.rs                            |  13 +-
+ 5 files changed, 168 insertions(+), 21 deletions(-)
+ create mode 100644 tests/mtext_frame_only_fill_properties.rs
+
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index fd664ac..142b612 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -1003,16 +1003,12 @@ impl<'a> DwgObjectWriter<'a> {
+             // Background flags BL 90 (0 = no background)
+             self.writer.write_bit_long(e.background_fill_flags);
+ 
+-            // A frame alone (0x10) does not carry fill properties in the
+-            // R2018 layout. Including them shifts the annotative/column
+-            // fields in ACAD. A frame combined with the fill/window-color
+-            // bits (e.g. 0x12) DOES carry them in R2018: the reference
+-            // writer emits scale/color/transparency there and its reader
+-            // expects them — omitting shifts the R2018 block and the record
+-            // is rejected ("Object improperly read: <AcDbMText>").
+-            // Pre-R2018 layouts carry fill properties only on bit 0x01.
++            // Fill (0x01) always carries the fill properties. From R2018 a text
++            // frame (0x10, also with the window colour, 0x12) does too, as the
++            // file header gives a maintenance version of 2 or more, by which
++            // AutoCAD goes. The window colour selector (0x02) alone has none.
+             let fill_present = if self.version.r2018_plus(self.dxf_version) {
+-                (e.background_fill_flags & 0x03) != 0
++                (e.background_fill_flags & 0x11) != 0
+             } else {
+                 (e.background_fill_flags & 0x01) != 0
+             };
+diff --git a/src/io/dwg/file_headers/file_header_ac18.rs b/src/io/dwg/file_headers/file_header_ac18.rs
+index e1c1e33..22167d9 100644
+--- a/src/io/dwg/file_headers/file_header_ac18.rs
++++ b/src/io/dwg/file_headers/file_header_ac18.rs
+@@ -37,6 +37,9 @@ use crate::types::DxfVersion;
+ /// File header/metadata size in bytes for AC18 format.
+ const FILE_HEADER_SIZE: usize = 0x100;
+ 
++/// The maintenance version AutoCAD 2025 gives its R2018 files (`$ACADMAINTVER`).
++const R2018_MAINTENANCE_VERSION: u32 = 328;
++
+ /// Maximum decompressed page size (default for `add_section`).
+ pub const DEFAULT_DECOMP_SIZE: usize = 0x7400;
+ 
+@@ -540,8 +543,15 @@ impl DwgFileHeaderWriterAC18 {
+             .map_or(0u32, |s| (s.seeker as u32) + 0x20);
+         output.write_u32::<LittleEndian>(app_info_addr)?;
+ 
+-        // 0x30: 0x50 (80) zero bytes
+-        output.write_all(&[0u8; 80])?;
++        // 0x30: 0x50 (80) bytes, zero but for the maintenance version of an
++        // R2018 file (0x3C, and again at 0x40): AutoCAD goes by the one at 0x3C
++        // for the layout of a framed MTEXT.
++        let mut tail = [0u8; 80];
++        if self.version >= DxfVersion::AC1032 {
++            tail[0x0C..0x10].copy_from_slice(&R2018_MAINTENANCE_VERSION.to_le_bytes());
++            tail[0x10..0x14].copy_from_slice(&R2018_MAINTENANCE_VERSION.to_le_bytes());
++        }
++        output.write_all(&tail)?;
+ 
+         // 0x80: Inner file header copy (0x6C bytes + the rest up to 0x100)
+         output.write_all(&inner_header)?;
+diff --git a/tests/issue142.rs b/tests/issue142.rs
+index b152a98..7117ecb 100644
+--- a/tests/issue142.rs
++++ b/tests/issue142.rs
+@@ -1,4 +1,7 @@
+ //! Frame-only R2018 MTEXT must not shift the annotative and column fields.
++//!
++//! AutoCAD expects the fill properties of a frame when the file header gives a maintenance version of 2 or more. The
++//! files of #142 gave 0, with which it does not; the ones written now give AutoCAD's own (328).
+ 
+ use std::collections::HashMap;
+ 
+@@ -112,7 +115,7 @@ fn assert_generated_layout(block_owned: bool) {
+             assert_eq!(reader.read_bit_double(), 1.0);
+             assert!(!reader.read_bit());
+             assert_eq!(reader.read_bit_long(), flags);
+-            if flags & 1 != 0 {
++            if flags != 0 {
+                 assert_eq!(reader.read_bit_double(), 2.25);
+                 assert_eq!(
+                     reader.read_cm_color(),
+@@ -153,12 +156,12 @@ fn assert_generated_layout(block_owned: bool) {
+ }
+ 
+ #[test]
+-fn r2018_model_space_mtext_frame_has_no_fill_payload() {
++fn r2018_model_space_mtext_frame_has_its_fill_properties() {
+     assert_generated_layout(false);
+ }
+ 
+ #[test]
+-fn r2018_block_owned_mtext_frame_has_no_fill_payload() {
++fn r2018_block_owned_mtext_frame_has_its_fill_properties() {
+     assert_generated_layout(true);
+ }
+ 
+@@ -377,9 +380,12 @@ fn r2018_native_frame_raw_record_is_normalized_on_rewrite() {
+     objects.read_common_entity_data(&mut reader, code);
+     skip_mtext_fields_before_background(&mut reader);
+     assert_eq!(reader.read_bit_long(), 16);
++    assert_eq!(reader.read_bit_double(), 2.25);
++    reader.read_cm_color();
++    reader.read_bit_long();
+     assert!(
+         reader.read_bit(),
+-        "annotative flag must immediately follow frame flags"
++        "annotative flag must immediately follow the fill properties"
+     );
+     assert_eq!(reader.read_bit_short(), 4);
+ }
+diff --git a/tests/mtext_frame_only_fill_properties.rs b/tests/mtext_frame_only_fill_properties.rs
+new file mode 100644
+index 0000000..2bed402
+--- /dev/null
++++ b/tests/mtext_frame_only_fill_properties.rs
+@@ -0,0 +1,134 @@
++//! A frame-only MTEXT (background flags 0x10: the text frame, no fill) has two layouts in an R2018 DWG: with the scale,
++//! colour and transparency after the flags, and without them. AutoCAD goes by the file's maintenance version, the word
++//! at 0x3C of the file header, which AutoCAD 2025 writes as 328 (its $ACADMAINTVER): from 2 on it expects them, and with
++//! 0 or 1 it does not. A record in the other layout makes it refuse the drawing. The files written here had a 0 there,
++//! so a frame could only be written without its scale, and one AutoCAD had made was refused when it was written back.
++
++use acadrust::entities::{EntityType, MText};
++use acadrust::types::{Color, DxfVersion, Vector3};
++use acadrust::{CadDocument, DwgReader, DwgWriter, Handle};
++use std::io::Cursor;
++
++/// Written before the maintenance version was: a frame without its scale, in a file with 0 at 0x3C.
++const OLD_LAYOUT: &[u8] = include_bytes!("fixtures/mtext-frame/frame-without-scale.dwg");
++
++fn frame_only() -> MText {
++    let mut mtext = MText::with_value("frame", Vector3::new(-99.4, 2205.1, 0.0));
++    mtext.height = 2.5;
++    mtext.rectangle_width = 40.0;
++    mtext.background_fill_flags = 0x10;
++    mtext.background_scale = 2.0;
++    mtext.background_color = Color::Index(4);
++    mtext
++}
++
++fn read(bytes: &[u8]) -> CadDocument {
++    DwgReader::from_stream(Cursor::new(bytes))
++        .read()
++        .expect("read dwg")
++}
++
++fn saved(mtext: MText, version: DxfVersion) -> (Vec<u8>, Handle) {
++    let mut doc = CadDocument::with_version(version);
++    let handle = doc.add_entity(EntityType::MText(Box::new(mtext))).unwrap();
++    (DwgWriter::write_to_vec(&doc).expect("write dwg"), handle)
++}
++
++fn text(doc: &CadDocument, handle: Handle) -> MText {
++    match doc.get_entity(handle) {
++        Some(EntityType::MText(m)) => (**m).clone(),
++        other => panic!("MTEXT lost, read {other:?}"),
++    }
++}
++
++fn after_dwg_save(mtext: MText) -> MText {
++    let (bytes, handle) = saved(mtext, DxfVersion::AC1032);
++    text(&read(&bytes), handle)
++}
++
++fn word(bytes: &[u8], at: usize) -> u32 {
++    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
++}
++
++#[test]
++fn an_r2018_file_says_its_maintenance_version() {
++    let (bytes, _) = saved(frame_only(), DxfVersion::AC1032);
++    assert_eq!((word(&bytes, 0x3C), word(&bytes, 0x40)), (328, 328));
++}
++
++#[test]
++fn an_older_file_has_none() {
++    for version in [DxfVersion::AC1018, DxfVersion::AC1024, DxfVersion::AC1027] {
++        let (bytes, _) = saved(MText::new(), version);
++        assert_eq!(
++            (word(&bytes, 0x3C), word(&bytes, 0x40)),
++            (0, 0),
++            "{version:?}"
++        );
++    }
++}
++
++#[test]
++fn a_new_frame_only_mtext_keeps_its_scale() {
++    let m = after_dwg_save(frame_only());
++    assert_eq!(m.background_fill_flags, 0x10);
++    assert_eq!(m.background_scale, 2.0);
++    assert_eq!(m.background_color, Color::Index(4));
++}
++
++#[test]
++fn a_frame_only_mtext_read_with_fill_properties_keeps_them() {
++    let second = after_dwg_save(after_dwg_save(frame_only()));
++    assert_eq!(second.background_fill_flags, 0x10);
++    assert_eq!(second.background_scale, 2.0);
++}
++
++/// The stored record is not copied into a file of the newer maintenance version: the frame would be in the old layout.
++#[test]
++fn a_frame_in_the_old_layout_is_written_in_the_new_one() {
++    let old = read(OLD_LAYOUT);
++    let handle = old
++        .entities()
++        .find(|e| matches!(e, EntityType::MText(_)))
++        .expect("the fixture's text")
++        .common()
++        .handle;
++    assert_eq!(word(OLD_LAYOUT, 0x3C), 0);
++
++    let bytes = DwgWriter::write_to_vec(&old).unwrap();
++    let m = text(&read(&bytes), handle);
++    assert_eq!(m.background_fill_flags, 0x10);
++    assert_eq!(m.background_scale, 1.5);
++    assert_eq!(m.value, "frame");
++}
++
++#[test]
++fn fill_and_window_colour_always_carry_them() {
++    for flags in [0x01, 0x03, 0x11, 0x12, 0x13] {
++        let mut m = frame_only();
++        m.background_fill_flags = flags;
++        let back = after_dwg_save(m);
++        assert_eq!(back.background_fill_flags, flags, "flags {flags:#x}");
++        assert_eq!(back.background_scale, 2.0, "flags {flags:#x}");
++    }
++}
++
++#[test]
++fn standalone_window_colour_preserves_non_annotative_dynamic_columns() {
++    let mut text = MText::with_value("column", Vector3::new(1.0, 2.0, 0.0));
++    text.background_fill_flags = 0x02;
++    text.is_annotative = false;
++    text.column_data.column_type = 2;
++    text.column_data.column_count = 1;
++    text.column_data.auto_height = false;
++    text.column_data.width = 40.0;
++    text.column_data.gutter = 2.5;
++    text.column_data.heights = vec![30.0];
++    let expected = text.column_data.clone();
++    for _ in 0..2 {
++        text = after_dwg_save(text);
++        assert_eq!(text.background_fill_flags, 0x02);
++        assert!(!text.is_annotative);
++        assert_eq!(text.column_data, expected);
++    }
++}
+diff --git a/tests/roundtrip.rs b/tests/roundtrip.rs
+index 016628f..8b97de8 100644
+--- a/tests/roundtrip.rs
++++ b/tests/roundtrip.rs
+@@ -2309,7 +2309,8 @@ fn dwg_mtext_background_fill_byblock_r2018() {
+ 
+ #[test]
+ fn dwg_mtext_text_frame_r2018() {
+-    // A frame alone has no background-fill payload in the R2018 layout.
++    // A frame alone has the background-fill payload in a file of the
++    // maintenance version written here (328, as AutoCAD 2025's).
+     let mut mtext = MText::with_value("Framed", Vector3::new(0.0, 0.0, 0.0));
+     mtext.background_fill_flags = 0x10; // TextFrame, no fill color bit
+     mtext.background_scale = 2.0;
+@@ -2317,11 +2318,11 @@ fn dwg_mtext_text_frame_r2018() {
+ 
+     let rt = dwg_roundtrip_mtext(DxfVersion::AC1032, mtext.clone());
+     assert_eq!(rt.background_fill_flags, 0x10, "R2018 text-frame flag");
+-    assert_eq!(rt.background_scale, 1.5, "R2018 text-frame default scale");
++    assert_eq!(rt.background_scale, 2.0, "R2018 text-frame scale");
+     assert_eq!(
+         rt.background_color,
+-        Color::ByLayer,
+-        "R2018 text-frame default color"
++        Color::from_index(5),
++        "R2018 text-frame color"
+     );
+     assert_eq!(rt.value, "Framed", "R2018 text-frame value desynced");
+ }
+@@ -2358,8 +2359,8 @@ fn dwg_mtext_text_frame_r2004_not_stored() {
+ fn dwg_mtext_text_frame_window_color_r2018() {
+     // Frame (0x10) combined with the drawing-window background color bit
+     // (0x02): the R2018 reference layout stores the fill payload (BD scale /
+-    // CMC color / BL transparency) for this combination — only a frame alone
+-    // (0x10) omits it. The ODA writer emits the payload for flags 0x12 and
++    // CMC color / BL transparency) for this combination in every maintenance
++    // version. The ODA writer emits the payload for flags 0x12 and
+     // its reader expects it; omitting desyncs the R2018 block and the record
+     // is rejected with "Object improperly read: <AcDbMText>".
+     let mut mtext = MText::with_value("Framed window color", Vector3::new(30.0, 19.0, 0.0));
