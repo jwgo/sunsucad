@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Kruglov Alex A." <3000@mail.ru>
+Date: Sat, 26 Dec 2026 03:46:34 +0900
+Subject: [PATCH] DXF writer: the plot style of a layer is looked up in the
+ drawing's own dictionary
+
+A layer without one gets the Normal style. It was taken from any dictionary that has a Normal, so with two of them the
+answer changed from run to run, and could be a record no layer may use.
+
+Ported from acadrust e4ab683a (#1008).
+---
+ src/io/dxf/writer/section_writer.rs  |  41 +++++++---
+ tests/dxf_normal_plotstyle_handle.rs | 109 +++++++++++++++++++++++++++
+ 2 files changed, 138 insertions(+), 12 deletions(-)
+ create mode 100644 tests/dxf_normal_plotstyle_handle.rs
+
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index 898ffd3..de64866 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -371,18 +371,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+                 _ => None,
+             })
+             .unwrap_or(Handle::NULL);
+-        self.normal_plotstyle_handle = document
+-            .objects
+-            .values()
+-            .find_map(|object| {
+-                if let ObjectType::DictionaryWithDefault(dict) = object {
+-                    if dict.entries.iter().any(|(name, _)| name == "Normal") {
+-                        return dict.default_handle.into();
+-                    }
+-                }
+-                None
+-            })
+-            .unwrap_or(Handle::NULL);
++        self.normal_plotstyle_handle =
++            Self::normal_plotstyle_handle(&document.objects, self.root_dict_handle);
+         self.valid_handles = set;
+         // Store ByLayer/ByBlock linetype handles for use as default in MLeader etc.
+         if let Some(lt) = document.line_types.get("ByLayer") {
+@@ -8132,6 +8122,33 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         best
+     }
+ 
++    /// The Normal plot style: the default record of the NOD's
++    /// ACAD_PLOTSTYLENAME dictionary. Files written by other programs may
++    /// also carry a second dictionary with default holding a Normal record (a
++    /// stray ACDBDICTIONARYWDFLT NOD entry), so the dictionary is looked up
++    /// by name: scanning the object map follows HashMap order and picks a
++    /// different record from run to run. Without an ACAD_PLOTSTYLENAME
++    /// dictionary with default there is no record to point at.
++    fn normal_plotstyle_handle(
++        objects: &std::collections::HashMap<Handle, ObjectType>,
++        root_dict_handle: Handle,
++    ) -> Handle {
++        let Some(ObjectType::Dictionary(root)) = objects.get(&root_dict_handle) else {
++            return Handle::NULL;
++        };
++        let Some(plot_style_names) = root.get("ACAD_PLOTSTYLENAME") else {
++            return Handle::NULL;
++        };
++        match objects.get(&plot_style_names) {
++            Some(ObjectType::DictionaryWithDefault(dict))
++                if dict.entries.iter().any(|(name, _)| name == "Normal") =>
++            {
++                dict.default_handle
++            }
++            _ => Handle::NULL,
++        }
++    }
++
+     fn write_dictionary(&mut self, dict: &Dictionary, document: &CadDocument) -> Result<()> {
+         let objects = &document.objects;
+         self.writer.write_string(0, "DICTIONARY")?;
+diff --git a/tests/dxf_normal_plotstyle_handle.rs b/tests/dxf_normal_plotstyle_handle.rs
+new file mode 100644
+index 0000000..c44166e
+--- /dev/null
++++ b/tests/dxf_normal_plotstyle_handle.rs
+@@ -0,0 +1,109 @@
++//! The layer plot style (390) of R2000+ files is the Normal record of the
++//! named object dictionary's ACAD_PLOTSTYLENAME dictionary. Files written by
++//! other programs may also carry a second dictionary with default holding its
++//! own Normal record (a stray ACDBDICTIONARYWDFLT entry in the NOD). A
++//! document like that made the writer emit a different 390 from run to run,
++//! because the dictionary was found by scanning the object map, which follows
++//! HashMap order.
++
++use acadrust::objects::{DictionaryWithDefault, ObjectType, PlaceHolder};
++use acadrust::types::DxfVersion;
++use acadrust::{CadDocument, DxfReader, DxfWriter, Handle};
++use std::io::Cursor;
++
++const VERSIONS: [DxfVersion; 6] = [
++    DxfVersion::AC1015,
++    DxfVersion::AC1018,
++    DxfVersion::AC1021,
++    DxfVersion::AC1024,
++    DxfVersion::AC1027,
++    DxfVersion::AC1032,
++];
++
++/// The Normal record of ACAD_PLOTSTYLENAME in a new document.
++fn canonical_normal(doc: &CadDocument) -> Handle {
++    match doc.objects.get(&doc.header.acad_plotstylename_dict_handle) {
++        Some(ObjectType::DictionaryWithDefault(dict)) => dict.default_handle,
++        other => panic!("new document: {other:?}"),
++    }
++}
++
++/// A document like the report's file: the ACAD_PLOTSTYLENAME dictionary with
++/// default a new document always has, plus (with `with_stray`) a second
++/// dictionary with default under a stray NOD entry, holding its own Normal
++/// record. Returns the two candidate records: ACAD_PLOTSTYLENAME's Normal and
++/// the stray's.
++fn doc_with_stray_default_dict(
++    version: DxfVersion,
++    with_stray: bool,
++) -> (CadDocument, Handle, Handle) {
++    let mut doc = CadDocument::with_version(version);
++    let nod_handle = doc.header.named_objects_dict_handle;
++    let normal = canonical_normal(&doc);
++    let mut stray_normal = Handle::NULL;
++
++    if with_stray {
++        let mut stray = DictionaryWithDefault::new();
++        stray.handle = doc.allocate_handle();
++        stray.owner = nod_handle;
++        let mut record = PlaceHolder::new();
++        record.handle = doc.allocate_handle();
++        record.owner = stray.handle;
++        stray.default_handle = record.handle;
++        stray.entries.push(("Normal".to_string(), record.handle));
++        stray_normal = record.handle;
++        let stray_handle = stray.handle;
++        doc.objects
++            .insert(stray.handle, ObjectType::DictionaryWithDefault(stray));
++        doc.objects
++            .insert(record.handle, ObjectType::PlaceHolder(record));
++        match doc.objects.get_mut(&nod_handle) {
++            Some(ObjectType::Dictionary(nod)) => {
++                nod.add_entry("ACDBDICTIONARYWDFLT", stray_handle);
++            }
++            other => panic!("new document: {other:?}"),
++        }
++    }
++    (doc, normal, stray_normal)
++}
++
++/// The 390 the writer gave layer "0" (its own plot style handle is null, so
++/// the writer substitutes the Normal plot style), read back from the file.
++/// A fresh document per call: the object map is a new HashMap every time, so
++/// a run-to-run dependent choice shows up as two different handles.
++fn written_layer_plot_style(version: DxfVersion, with_stray: bool) -> (Handle, Handle, Handle) {
++    let (doc, normal, stray) = doc_with_stray_default_dict(version, with_stray);
++    let dxf = DxfWriter::new(&doc).write_to_vec().expect("write dxf");
++    let back = DxfReader::from_reader(Cursor::new(dxf))
++        .expect("open written dxf")
++        .read()
++        .expect("read written dxf");
++    let layer = back
++        .layers
++        .iter()
++        .find(|layer| layer.name == "0")
++        .expect("layer 0");
++    (layer.plotstyle_handle, normal, stray)
++}
++
++#[test]
++fn layer_plot_style_is_the_normal_of_acad_plotstylename() {
++    for version in VERSIONS {
++        for _ in 0..16 {
++            let (handle, normal, stray) = written_layer_plot_style(version, true);
++            assert_ne!(normal, stray, "{version:?}: test setup");
++            assert_eq!(
++                handle, normal,
++                "{version:?}: 390 must be ACAD_PLOTSTYLENAME's Normal record in every run"
++            );
++        }
++    }
++}
++
++#[test]
++fn without_a_stray_the_normal_is_written_as_before() {
++    for version in VERSIONS {
++        let (handle, normal, _) = written_layer_plot_style(version, false);
++        assert_eq!(handle, normal, "{version:?}");
++    }
++}

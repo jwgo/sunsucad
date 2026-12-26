@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Travis Hughes <travisjhughes@gmail.com>
+Date: Sat, 26 Dec 2026 03:44:22 +0900
+Subject: [PATCH] DXF: a count larger than the data that follows it ends where
+ the data does
+
+A hatch, or the dependencies of an associative variable, was filled with made-up items up to the count the file
+claims: minutes and gigabytes for a small damaged file.
+
+Ported from acadrust 2ed6c222 (#863).
+---
+ src/io/dxf/reader/section_reader.rs           | 101 ++++-----
+ .../dxf/reader/section_reader/associative.rs  |  12 +-
+ tests/dxf_declared_counts.rs                  | 204 ++++++++++++++++++
+ 3 files changed, 268 insertions(+), 49 deletions(-)
+ create mode 100644 tests/dxf_declared_counts.rs
+
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index 515959b..02d429e 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -16045,6 +16045,11 @@ impl<'a> SectionReader<'a> {
+                     // (dash count) and that many 49 (dash length) codes.
+                     let num_lines = pair.as_i16().unwrap_or(0).max(0) as usize;
+                     for _ in 0..num_lines {
++                        // Stop at end of input: the count is the file's
++                        // claim, not a promise that the lines follow.
++                        if self.reader.peek_code()?.is_none() {
++                            break;
++                        }
+                         let line = self.read_hatch_pattern_line()?;
+                         hatch.pattern.lines.push(line);
+                     }
+@@ -16110,15 +16115,16 @@ impl<'a> SectionReader<'a> {
+                     let num_handles = pair.as_i32().unwrap_or(0).max(0) as usize;
+                     current_path_handles.reserve(num_handles.min(100_000));
+                     for _ in 0..num_handles {
+-                        if let Some(hp) = self.reader.read_pair()? {
+-                            if hp.code == 330 {
+-                                if let Some(h) = hp.as_handle() {
+-                                    current_path_handles.push(Handle::new(h));
+-                                }
+-                            } else {
+-                                self.reader.push_back(hp);
+-                                break;
++                        let Some(hp) = self.reader.read_pair()? else {
++                            break;
++                        };
++                        if hp.code == 330 {
++                            if let Some(h) = hp.as_handle() {
++                                current_path_handles.push(Handle::new(h));
+                             }
++                        } else {
++                            self.reader.push_back(hp);
++                            break;
+                         }
+                     }
+                 }
+@@ -16134,16 +16140,16 @@ impl<'a> SectionReader<'a> {
+                     // 10/20 codes read here can't be confused with edge vertices.
+                     let n = pair.as_i32().unwrap_or(0).max(0);
+                     for _ in 0..n {
+-                        let mut x = 0.0;
+                         let mut y = 0.0;
+-                        if let Some(p) = self.reader.read_pair()? {
+-                            if p.code == 10 {
+-                                x = p.as_double().unwrap_or(0.0);
+-                            } else {
+-                                self.reader.push_back(p);
+-                                break;
+-                            }
++                        // End of input ends the list, whatever the count says.
++                        let Some(p) = self.reader.read_pair()? else {
++                            break;
++                        };
++                        if p.code != 10 {
++                            self.reader.push_back(p);
++                            break;
+                         }
++                        let x = p.as_double().unwrap_or(0.0);
+                         if let Some(p) = self.reader.read_pair()? {
+                             if p.code == 20 {
+                                 y = p.as_double().unwrap_or(0.0);
+@@ -16435,13 +16441,14 @@ impl<'a> SectionReader<'a> {
+         let knot_count = num_knots.max(0) as usize;
+         edge.knots.reserve(knot_count.min(100_000));
+         for _ in 0..knot_count {
+-            if let Some(p) = self.reader.read_pair()? {
+-                if p.code == 40 {
+-                    edge.knots.push(p.as_double().unwrap_or(0.0));
+-                } else {
+-                    self.reader.push_back(p);
+-                    break;
+-                }
++            let Some(p) = self.reader.read_pair()? else {
++                break;
++            };
++            if p.code == 40 {
++                edge.knots.push(p.as_double().unwrap_or(0.0));
++            } else {
++                self.reader.push_back(p);
++                break;
+             }
+         }
+ 
+@@ -16449,18 +16456,17 @@ impl<'a> SectionReader<'a> {
+         let control_point_count = num_control_points.max(0) as usize;
+         edge.control_points.reserve(control_point_count.min(100_000));
+         for _ in 0..control_point_count {
+-            let mut x = 0.0;
+             let mut y = 0.0;
+             let mut w = 1.0;
+-            // Read 10, 20
+-            if let Some(p) = self.reader.read_pair()? {
+-                if p.code == 10 {
+-                    x = p.as_double().unwrap_or(0.0);
+-                } else {
+-                    self.reader.push_back(p);
+-                    break;
+-                }
++            // Read 10, 20. End of input ends the list, whatever the count says.
++            let Some(p) = self.reader.read_pair()? else {
++                break;
++            };
++            if p.code != 10 {
++                self.reader.push_back(p);
++                break;
+             }
++            let x = p.as_double().unwrap_or(0.0);
+             if let Some(p) = self.reader.read_pair()? {
+                 if p.code == 20 {
+                     y = p.as_double().unwrap_or(0.0);
+@@ -16493,16 +16499,15 @@ impl<'a> SectionReader<'a> {
+         let fit_point_count = num_fit_points.max(0) as usize;
+         edge.fit_points.reserve(fit_point_count.min(100_000));
+         for _ in 0..fit_point_count {
+-            let mut x = 0.0;
+             let mut y = 0.0;
+-            if let Some(p) = self.reader.read_pair()? {
+-                if p.code == 11 {
+-                    x = p.as_double().unwrap_or(0.0);
+-                } else {
+-                    self.reader.push_back(p);
+-                    break;
+-                }
++            let Some(p) = self.reader.read_pair()? else {
++                break;
++            };
++            if p.code != 11 {
++                self.reader.push_back(p);
++                break;
+             }
++            let x = p.as_double().unwrap_or(0.0);
+             if let Some(p) = self.reader.read_pair()? {
+                 if p.code == 21 {
+                     y = p.as_double().unwrap_or(0.0);
+@@ -16562,17 +16567,17 @@ impl<'a> SectionReader<'a> {
+ 
+         // Read vertices: 10/20 (coords), optional 42 (bulge)
+         for _ in 0..vertex_count {
+-            let mut x = 0.0;
+             let mut y = 0.0;
+             let mut bulge = 0.0;
+-            if let Some(p) = self.reader.read_pair()? {
+-                if p.code == 10 {
+-                    x = p.as_double().unwrap_or(0.0);
+-                } else {
+-                    self.reader.push_back(p);
+-                    break;
+-                }
++            // End of input ends the list, whatever the count says.
++            let Some(p) = self.reader.read_pair()? else {
++                break;
++            };
++            if p.code != 10 {
++                self.reader.push_back(p);
++                break;
+             }
++            let x = p.as_double().unwrap_or(0.0);
+             if let Some(p) = self.reader.read_pair()? {
+                 if p.code == 20 {
+                     y = p.as_double().unwrap_or(0.0);
+diff --git a/src/io/dxf/reader/section_reader/associative.rs b/src/io/dxf/reader/section_reader/associative.rs
+index 6c6d26f..55190bc 100644
+--- a/src/io/dxf/reader/section_reader/associative.rs
++++ b/src/io/dxf/reader/section_reader/associative.rs
+@@ -166,6 +166,12 @@ impl<'a> AssocCursor<'a> {
+         self.entries.get(self.position).map(|entry| entry.0)
+     }
+ 
++    /// Groups left to read. An item takes at least one, so a count read
++    /// from the file is capped by this before allocating for it.
++    fn remaining(&self) -> usize {
++        self.entries.len().saturating_sub(self.position)
++    }
++
+     fn consecutive_handles(&mut self, code: i32) -> Vec<Handle> {
+         let mut values = Vec::new();
+         while self.peek_code() == Some(code) {
+@@ -1535,7 +1541,11 @@ impl<'a> SectionReader<'a> {
+                     String::new()
+                 };
+                 let flag = cursor.bool(290);
+-                let count = cursor.i32(90).max(0);
++                // Each dependency is a 360 and a 90 group, so the groups
++                // left bound how many can follow.
++                let count = (cursor.i32(90).max(0) as usize)
++                    .min(cursor.remaining() / 2)
++                    .min(100_000);
+                 let dependencies = (0..count)
+                     .map(|_| AssocVariableDependency {
+                         dependency: cursor.handle(360),
+diff --git a/tests/dxf_declared_counts.rs b/tests/dxf_declared_counts.rs
+new file mode 100644
+index 0000000..77e42c2
+--- /dev/null
++++ b/tests/dxf_declared_counts.rs
+@@ -0,0 +1,204 @@
++//! Counts a DXF file declares for the items that follow (HATCH boundary
++//! vertices, seed points, spline data, pattern lines, ASSOCVARIABLE
++//! dependencies) are a claim, not a promise. The reader keeps only the items
++//! the file holds: a count larger than the data never turns into that many
++//! default items.
++
++use std::io::Cursor;
++
++use acadrust::entities::hatch::{BoundaryEdge, Hatch};
++use acadrust::entities::EntityType;
++use acadrust::objects::{AssocVariable, AssociativeData, ObjectType};
++use acadrust::{CadDocument, DxfReader};
++
++/// Well past anything the files below hold, and small enough that a reader
++/// which trusts it still finishes quickly.
++const DECLARED: &str = "1000000";
++
++fn dxf(pairs: &[(&str, &str)]) -> Vec<u8> {
++    let mut text = String::new();
++    for (code, value) in pairs {
++        text.push_str(code);
++        text.push('\n');
++        text.push_str(value);
++        text.push('\n');
++    }
++    text.into_bytes()
++}
++
++/// Recovers whatever a file holds, including one cut short mid-entity.
++fn recover(bytes: Vec<u8>) -> CadDocument {
++    DxfReader::from_reader(Cursor::new(bytes))
++        .unwrap()
++        .recover()
++        .unwrap()
++        .document
++}
++
++/// A HATCH whose file ends right after `tail`.
++fn truncated_hatch(tail: &[(&str, &str)]) -> Hatch {
++    let mut pairs = vec![
++        ("0", "SECTION"),
++        ("2", "ENTITIES"),
++        ("0", "HATCH"),
++        ("5", "2A"),
++        ("100", "AcDbEntity"),
++        ("8", "0"),
++        ("100", "AcDbHatch"),
++        ("2", "SOLID"),
++        ("70", "1"),
++        ("71", "0"),
++    ];
++    pairs.extend_from_slice(tail);
++    let document = recover(dxf(&pairs));
++    let hatch = document.entities().find_map(|entity| match entity {
++        EntityType::Hatch(hatch) => Some((**hatch).clone()),
++        _ => None,
++    });
++    hatch.expect("the hatch is recovered")
++}
++
++fn edges(hatch: &Hatch) -> Vec<&BoundaryEdge> {
++    hatch
++        .paths
++        .iter()
++        .flat_map(|path| path.edges.iter())
++        .collect()
++}
++
++#[test]
++fn hatch_polyline_boundary_keeps_only_the_vertices_present() {
++    let hatch = truncated_hatch(&[
++        ("91", "1"),
++        ("92", "2"),
++        ("72", "0"),
++        ("73", "1"),
++        ("93", DECLARED),
++        ("10", "1.0"),
++        ("20", "2.0"),
++    ]);
++    let vertices: Vec<_> = edges(&hatch)
++        .into_iter()
++        .filter_map(|edge| match edge {
++            BoundaryEdge::Polyline(polyline) => Some(polyline.vertices.len()),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(vertices, vec![1]);
++}
++
++#[test]
++fn hatch_seed_points_keep_only_the_points_present() {
++    let hatch = truncated_hatch(&[("91", "0"), ("98", DECLARED), ("10", "3.0"), ("20", "4.0")]);
++    assert_eq!(hatch.seed_points.len(), 1);
++    assert_eq!(hatch.seed_points[0].x, 3.0);
++    assert_eq!(hatch.seed_points[0].y, 4.0);
++}
++
++#[test]
++fn hatch_spline_edge_keeps_only_the_control_points_present() {
++    let hatch = truncated_hatch(&[
++        ("91", "1"),
++        ("92", "1"),
++        ("93", "1"),
++        ("72", "4"),
++        ("94", "3"),
++        ("73", "0"),
++        ("74", "0"),
++        ("95", "0"),
++        ("96", DECLARED),
++        ("10", "5.0"),
++        ("20", "6.0"),
++    ]);
++    let control_points: Vec<_> = edges(&hatch)
++        .into_iter()
++        .filter_map(|edge| match edge {
++            BoundaryEdge::Spline(spline) => Some(spline.control_points.len()),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(control_points, vec![1]);
++}
++
++#[test]
++fn hatch_spline_edge_keeps_only_the_fit_points_present() {
++    let hatch = truncated_hatch(&[
++        ("91", "1"),
++        ("92", "1"),
++        ("93", "1"),
++        ("72", "4"),
++        ("94", "3"),
++        ("73", "0"),
++        ("74", "0"),
++        ("95", "0"),
++        ("96", "0"),
++        ("97", DECLARED),
++        ("11", "7.0"),
++        ("21", "8.0"),
++    ]);
++    let fit_points: Vec<_> = edges(&hatch)
++        .into_iter()
++        .filter_map(|edge| match edge {
++            BoundaryEdge::Spline(spline) => Some(spline.fit_points.len()),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(fit_points, vec![1]);
++}
++
++#[test]
++fn hatch_pattern_keeps_only_the_lines_present() {
++    // Group 78 is a 16-bit count, so the largest claim it can make is 32767.
++    let hatch = truncated_hatch(&[("91", "0"), ("78", "32767"), ("53", "45.0"), ("79", "0")]);
++    assert_eq!(hatch.pattern.lines.len(), 1);
++}
++
++#[test]
++fn assoc_variable_keeps_only_the_dependencies_present() {
++    let bytes = dxf(&[
++        ("0", "SECTION"),
++        ("2", "OBJECTS"),
++        ("0", "ACDBASSOCVARIABLE"),
++        ("5", "32"),
++        ("330", "C"),
++        ("100", "AcDbAssocAction"),
++        ("90", "0"),
++        ("90", "0"),
++        ("330", "0"),
++        ("360", "0"),
++        ("90", "0"),
++        ("90", "0"),
++        ("90", "0"),
++        ("100", "AcDbAssocVariable"),
++        ("90", "0"),
++        ("1", "d1"),
++        ("1", ""),
++        ("1", ""),
++        ("1", ""),
++        ("290", "0"),
++        ("290", "0"),
++        ("90", DECLARED),
++        ("360", "77"),
++        ("90", "0"),
++        ("0", "ENDSEC"),
++        ("0", "EOF"),
++    ]);
++    let document = DxfReader::from_reader(Cursor::new(bytes))
++        .unwrap()
++        .read()
++        .unwrap();
++    let variable: Vec<&AssocVariable> = document
++        .objects
++        .values()
++        .filter_map(|object| match object {
++            ObjectType::Associative(associative) => match &associative.data {
++                AssociativeData::Variable(variable) => Some(variable),
++                _ => None,
++            },
++            _ => None,
++        })
++        .collect();
++    assert_eq!(variable.len(), 1);
++    assert_eq!(variable[0].dependencies.len(), 1);
++    assert_eq!(variable[0].dependencies[0].dependency.value(), 0x77);
++}

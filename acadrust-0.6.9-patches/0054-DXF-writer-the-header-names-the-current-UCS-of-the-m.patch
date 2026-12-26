@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lipanconjured <lipanconjured@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:45:43 +0900
+Subject: [PATCH] DXF writer: the header names the current UCS of the model and
+ of the sheet
+
+$UCSNAME and $PUCSNAME were left out. The frame of the sheet's UCS is written here already.
+
+Ported from acadrust 9de30c71 (#949).
+---
+ src/io/dxf/writer/section_writer.rs |  12 +++
+ tests/dxf_ucs_header.rs             | 112 ++++++++++++++++++++++++++++
+ 2 files changed, 124 insertions(+)
+ create mode 100644 tests/dxf_ucs_header.rs
+
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index d250c57..898ffd3 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -995,6 +995,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+ 
+         // === UCS ===
+         self.write_header_variable("$UNITMODE", |w| w.write_i16(70, hdr.unit_mode))?;
++        // A named UCS by its name; the world (unnamed) UCS has none.
++        if !hdr.model_space_ucs_name.is_empty() {
++            self.write_header_variable("$UCSNAME", |w| {
++                w.write_string(2, &hdr.model_space_ucs_name)
++            })?;
++        }
+         self.write_header_variable("$UCSORG", |w| {
+             let v = &hdr.model_space_ucs_origin;
+             w.write_double(10, v.x)?;
+@@ -1013,6 +1019,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             w.write_double(20, v.y)?;
+             w.write_double(30, v.z)
+         })?;
++        // The paper space UCS; its frame is written with the other settings.
++        if !hdr.paper_space_ucs_name.is_empty() {
++            self.write_header_variable("$PUCSNAME", |w| {
++                w.write_string(2, &hdr.paper_space_ucs_name)
++            })?;
++        }
+ 
+         self.writer.write_section_end()?;
+         Ok(())
+diff --git a/tests/dxf_ucs_header.rs b/tests/dxf_ucs_header.rs
+new file mode 100644
+index 0000000..0c83936
+--- /dev/null
++++ b/tests/dxf_ucs_header.rs
+@@ -0,0 +1,112 @@
++//! The DXF header holds the current model space UCS by name (`$UCSNAME`) and
++//! the paper space UCS (`$PUCSNAME`, `$PUCSORG`, `$PUCSXDIR`, `$PUCSYDIR`).
++//! The DXF reader reads all of them into the document header, so the writer
++//! must write them for a DXF round trip to keep them.
++
++use std::io::Cursor;
++
++use acadrust::tables::Ucs;
++use acadrust::types::Vector3;
++use acadrust::{CadDocument, DxfReader, DxfVersion, DxfWriter};
++
++fn add_ucs(doc: &mut CadDocument, name: &str) {
++    let mut ucs = Ucs::new(name);
++    ucs.handle = doc.allocate_handle();
++    doc.ucss.add(ucs).unwrap();
++}
++
++/// A document whose model space UCS is the named "SITE" and whose paper
++/// space UCS is the named "SHEET", turned a quarter turn about Z.
++fn document(version: DxfVersion) -> CadDocument {
++    let mut doc = CadDocument::with_version(version);
++    add_ucs(&mut doc, "SITE");
++    add_ucs(&mut doc, "SHEET");
++    doc.header.model_space_ucs_name = "SITE".to_string();
++    doc.header.paper_space_ucs_name = "SHEET".to_string();
++    doc.header.paper_space_ucs_origin = Vector3::new(1.0, 2.0, 3.0);
++    doc.header.paper_space_ucs_x_axis = Vector3::new(0.0, 1.0, 0.0);
++    doc.header.paper_space_ucs_y_axis = Vector3::new(-1.0, 0.0, 0.0);
++    doc
++}
++
++fn write(doc: &CadDocument) -> Vec<u8> {
++    DxfWriter::new(doc).write_to_vec().expect("DXF write")
++}
++
++fn dxf_roundtrip(doc: &CadDocument) -> CadDocument {
++    DxfReader::from_reader(Cursor::new(write(doc)))
++        .expect("DXF reader")
++        .read()
++        .expect("DXF read")
++}
++
++/// The names of the header variables a DXF text file holds.
++fn header_variables(dxf: &[u8]) -> Vec<String> {
++    let text = String::from_utf8_lossy(dxf);
++    let lines: Vec<&str> = text.lines().collect();
++    lines
++        .as_chunks::<2>()
++        .0
++        .iter()
++        .take_while(|pair| !(pair[0].trim() == "0" && pair[1].trim() == "ENDSEC"))
++        .filter(|pair| pair[0].trim() == "9")
++        .map(|pair| pair[1].trim().to_string())
++        .collect()
++}
++
++const VERSIONS: [DxfVersion; 2] = [DxfVersion::AC1015, DxfVersion::AC1032];
++
++#[test]
++fn a_dxf_header_writes_the_ucs_name_and_paper_space_ucs() {
++    for version in VERSIONS {
++        let names = header_variables(&write(&document(version)));
++        for name in [
++            "$UCSNAME",
++            "$PUCSNAME",
++            "$PUCSORG",
++            "$PUCSXDIR",
++            "$PUCSYDIR",
++        ] {
++            assert!(names.iter().any(|n| n == name), "{version:?}: {name}");
++        }
++    }
++}
++
++#[test]
++fn the_model_space_ucs_name_survives_dxf() {
++    for version in VERSIONS {
++        let read = dxf_roundtrip(&document(version));
++        assert_eq!(read.header.model_space_ucs_name, "SITE", "{version:?}");
++    }
++}
++
++#[test]
++fn the_paper_space_ucs_survives_dxf() {
++    for version in VERSIONS {
++        let read = dxf_roundtrip(&document(version));
++        assert_eq!(read.header.paper_space_ucs_name, "SHEET", "{version:?}");
++        assert_eq!(
++            read.header.paper_space_ucs_origin,
++            Vector3::new(1.0, 2.0, 3.0),
++            "{version:?}"
++        );
++        assert_eq!(
++            read.header.paper_space_ucs_x_axis,
++            Vector3::new(0.0, 1.0, 0.0),
++            "{version:?}"
++        );
++        assert_eq!(
++            read.header.paper_space_ucs_y_axis,
++            Vector3::new(-1.0, 0.0, 0.0),
++            "{version:?}"
++        );
++    }
++}
++
++#[test]
++fn an_unnamed_ucs_writes_no_name() {
++    // Control: the world (unnamed) UCS has no name to write.
++    let doc = CadDocument::with_version(DxfVersion::AC1032);
++    let names = header_variables(&write(&doc));
++    assert!(!names.iter().any(|n| n == "$UCSNAME" || n == "$PUCSNAME"));
++}

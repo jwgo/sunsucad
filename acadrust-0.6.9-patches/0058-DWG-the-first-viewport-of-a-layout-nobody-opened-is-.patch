@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hakan Seven <hakanseven8125@gmail.com>
+Date: Sat, 26 Dec 2026 03:46:20 +0900
+Subject: [PATCH] DWG: the first viewport of a layout nobody opened is not
+ taken for the sheet
+
+From 2004 on a layout lists its viewports, and one that was never opened lists none: the viewports in its block are
+the drawing's own. The first was numbered 1, which is the sheet itself, and what it shows disappeared. In a DWG made
+from such a layout the sheet's viewport is added, as AutoCAD does when it opens the DXF.
+
+Ported from acadrust 697e27ba (#1645).
+---
+ src/io/dwg/dwg_document_builder.rs           | 17 +++-
+ src/io/dwg/dwg_writer.rs                     | 91 ++++++++++++++++++++
+ tests/dwg_layout_without_overall_viewport.rs | 69 +++++++++++++++
+ 3 files changed, 173 insertions(+), 4 deletions(-)
+ create mode 100644 tests/dwg_layout_without_overall_viewport.rs
+
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index d17a8b3..93f99df 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -956,13 +956,19 @@ impl DwgDocumentBuilder {
+                 }
+                 _ => None,
+             });
++            // R2004+ lists the layout's viewports: a layout that was never
++            // activated lists none and links none, and its viewports are
++            // all authored ones, numbered from 2 (#1644).
++            let never_activated = document.version >= crate::types::DxfVersion::AC1018
++                && layout.is_some_and(|layout| layout.viewports.is_empty() && layout.viewport.is_null());
+             // R2000 layouts list no viewports. Their last active one may be any of them;
+             // the sheet's own is the first of the block, the one AutoCAD's
+             // viewport header table calls "1".
+             let overall = layout
+                 .filter(|layout| {
+-                    !layout.viewports.is_empty()
+-                        || document.version >= crate::types::DxfVersion::AC1018
++                    !never_activated
++                        && (!layout.viewports.is_empty()
++                            || document.version >= crate::types::DxfVersion::AC1018)
+                 })
+                 .and_then(|layout| {
+                     layout
+@@ -973,14 +979,17 @@ impl DwgDocumentBuilder {
+                         .chain(std::iter::once(layout.viewport))
+                         .find(|handle| viewports.contains(handle))
+                 })
+-                .or_else(|| viewports.first().copied());
+-            let used_ids: HashSet<i16> = viewports
++                .or_else(|| viewports.first().copied().filter(|_| !never_activated));
++            let mut used_ids: HashSet<i16> = viewports
+                 .iter()
+                 .filter_map(|handle| match document.get_entity(*handle) {
+                     Some(EntityType::Viewport(viewport)) if viewport.id > 0 => Some(viewport.id),
+                     _ => None,
+                 })
+                 .collect();
++            if never_activated {
++                used_ids.insert(1);
++            }
+             let mut available_ids = (1..=i16::MAX).filter(|id| !used_ids.contains(id));
+             let order: Vec<Handle> = overall
+                 .into_iter()
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index df29bfc..cc4da74 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -74,6 +74,7 @@ impl DwgWriter {
+         prepare_database_references(&mut prepared);
+         prepare_table_keys(&mut prepared);
+         prepare_active_viewport_elevation(&mut prepared);
++        prepare_overall_viewports(&mut prepared);
+         prepare_roundtrip_records(&mut prepared);
+         prepare_table_style_roundtrip(&mut prepared);
+         prepare_plot_style_name_dictionary(&mut prepared);
+@@ -182,6 +183,7 @@ impl DwgWriter {
+         prepare_database_references(&mut prepared);
+         prepare_table_keys(&mut prepared);
+         prepare_active_viewport_elevation(&mut prepared);
++        prepare_overall_viewports(&mut prepared);
+         prepare_roundtrip_records(&mut prepared);
+         prepare_table_style_roundtrip(&mut prepared);
+         prepare_plot_style_name_dictionary(&mut prepared);
+@@ -317,6 +319,95 @@ pub(crate) fn prepare_active_viewport_elevation(document: &mut std::borrow::Cow<
+     }
+ }
+ 
++/// Give each paper-space layout whose viewports all carry an ID above 1 (no
++/// overall viewport) an overall viewport the size of its paper, first in its viewport list.
++///
++/// A DWG keeps no viewport IDs: a reader takes the first viewport of the
++/// layout's list for the overall one. A layout written from a DXF that only
++/// holds the authored viewports would hand that role to the first of them,
++/// and its view would be lost. AutoCAD adds the overall viewport when it
++/// loads such a DXF; this does the same before the DWG is written (#1644).
++fn prepare_overall_viewports(document: &mut std::borrow::Cow<'_, CadDocument>) {
++    use crate::entities::{EntityType, Viewport, ViewportStatusFlags};
++    use crate::objects::ObjectType;
++    use crate::types::Vector3;
++    let mut missing = Vec::new();
++    for block in document.block_records.iter().filter(|block| block.is_paper_space()) {
++        let ids: Vec<i16> = block
++            .entity_handles
++            .iter()
++            .filter_map(|handle| match document.get_entity(*handle) {
++                Some(EntityType::Viewport(viewport)) => Some(viewport.id),
++                _ => None,
++            })
++            .collect();
++        // Only explicit IDs tell: an ID of 0 is unnumbered and may well be
++        // the overall viewport.
++        if ids.is_empty() || ids.iter().any(|id| *id <= 1) {
++            continue;
++        }
++        let layout = document.objects.iter().find_map(|(handle, object)| match object {
++            ObjectType::Layout(layout) if layout.block_record == block.handle => {
++                Some((*handle, layout))
++            }
++            _ => None,
++        });
++        let Some((layout_handle, layout)) = layout else {
++            continue;
++        };
++        missing.push((block.handle, layout_handle, paper_area(layout)));
++    }
++    if missing.is_empty() {
++        return;
++    }
++    let document = document.to_mut();
++    for (block_handle, layout_handle, (min, max)) in missing {
++        let mut viewport = Viewport::new();
++        viewport.common.owner_handle = block_handle;
++        viewport.id = 1;
++        viewport.status = ViewportStatusFlags::default_on();
++        viewport.center = Vector3::new((min.0 + max.0) / 2.0, (min.1 + max.1) / 2.0, 0.0);
++        viewport.width = max.0 - min.0;
++        viewport.height = max.1 - min.1;
++        viewport.view_center = viewport.center;
++        viewport.view_height = viewport.height;
++        let handle = document.add_loaded_entity(EntityType::Viewport(Box::new(viewport)));
++        if let Some(block) = document.block_records.iter_mut().find(|b| b.handle == block_handle) {
++            block.entity_handles.retain(|h| *h != handle);
++            block.entity_handles.insert(0, handle);
++        }
++        if let Some(ObjectType::Layout(layout)) = document.objects.get_mut(&layout_handle) {
++            layout.viewports.retain(|h| *h != handle);
++            layout.viewports.insert(0, handle);
++            if layout.viewport.is_null() {
++                layout.viewport = handle;
++            }
++        }
++    }
++}
++
++/// A layout's paper in paper units: its limits, or the paper size of its
++/// plot settings when the limits are empty.
++fn paper_area(layout: &crate::objects::Layout) -> ((f64, f64), (f64, f64)) {
++    let (min, max) = (layout.min_limits, layout.max_limits);
++    if max.0 > min.0 && max.1 > min.1 {
++        return (min, max);
++    }
++    let (mut width, mut height) = (layout.paper_width, layout.paper_height);
++    if layout.plot_rotation % 2 == 1 {
++        std::mem::swap(&mut width, &mut height);
++    }
++    if layout.plot_paper_units == 0 {
++        width /= 25.4;
++        height /= 25.4;
++    }
++    if width > 0.0 && height > 0.0 {
++        ((0.0, 0.0), (width, height))
++    } else {
++        ((0.0, 0.0), (297.0, 210.0))
++    }
++}
++
+ /// A DWG XDATA block is framed by a signed 16-bit size, so one application's
+ /// record on one entity holds at most 32,767 bytes. Refuse the save rather
+ /// than drop a larger record from the file (#842).
+diff --git a/tests/dwg_layout_without_overall_viewport.rs b/tests/dwg_layout_without_overall_viewport.rs
+new file mode 100644
+index 0000000..e6eaa6b
+--- /dev/null
++++ b/tests/dwg_layout_without_overall_viewport.rs
+@@ -0,0 +1,69 @@
++//! A paper-space layout that has viewports but no overall one (as a DXF
++//! written by another library can hold, #1644) gets an overall viewport the
++//! size of its paper when it is written as DWG, so the authored viewport
++//! keeps its view instead of being read back as the overall one.
++
++use acadrust::entities::{EntityType, Viewport};
++use acadrust::objects::ObjectType;
++use acadrust::types::{Handle, Vector3};
++use acadrust::{CadDocument, DwgReader, DwgWriter};
++use std::io::Cursor;
++
++fn layout_block(doc: &CadDocument, name: &str) -> Handle {
++    doc.objects
++        .values()
++        .find_map(|object| match object {
++            ObjectType::Layout(layout) if layout.name == name => Some(layout.block_record),
++            _ => None,
++        })
++        .expect("layout")
++}
++
++fn viewports(doc: &CadDocument, block: Handle) -> Vec<Viewport> {
++    let block = doc.block_records.iter().find(|b| b.handle == block).expect("block");
++    block
++        .entity_handles
++        .iter()
++        .filter_map(|handle| match doc.get_entity(*handle) {
++            Some(EntityType::Viewport(viewport)) => Some((**viewport).clone()),
++            _ => None,
++        })
++        .collect()
++}
++
++#[test]
++fn an_authored_viewport_alone_is_not_written_as_the_overall_one() {
++    let mut doc = CadDocument::new();
++    doc.add_layout("Sheet").unwrap();
++    let block = layout_block(&doc, "Sheet");
++    for viewport in viewports(&doc, block) {
++        doc.remove_entity(viewport.common.handle);
++    }
++    for object in doc.objects.values_mut() {
++        if let ObjectType::Layout(layout) = object {
++            if layout.name == "Sheet" {
++                layout.viewports.clear();
++                layout.viewport = Handle::NULL;
++                layout.min_limits = (0.0, 0.0);
++                layout.max_limits = (420.0, 297.0);
++            }
++        }
++    }
++    let mut authored = Viewport::new();
++    authored.id = 3;
++    authored.center = Vector3::new(100.0, 100.0, 0.0);
++    authored.width = 150.0;
++    authored.height = 100.0;
++    doc.add_entity_to_layout(EntityType::Viewport(Box::new(authored)), "Sheet")
++        .unwrap();
++
++    let bytes = DwgWriter::write_to_vec(&doc).unwrap();
++    let read = DwgReader::from_stream(Cursor::new(bytes)).read().unwrap();
++    let block = layout_block(&read, "Sheet");
++    let mut found: Vec<(i16, f64, f64)> = viewports(&read, block)
++        .iter()
++        .map(|viewport| (viewport.id, viewport.width, viewport.height))
++        .collect();
++    found.sort_by_key(|(id, ..)| *id);
++    assert_eq!(found, vec![(1, 420.0, 297.0), (2, 150.0, 100.0)]);
++}

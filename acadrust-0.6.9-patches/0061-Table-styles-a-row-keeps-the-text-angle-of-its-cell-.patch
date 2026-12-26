@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adrian Savu <adrian.alex.savu@gmail.com>
+Date: Sat, 26 Dec 2026 03:46:21 +0900
+Subject: [PATCH] Table styles: a row keeps the text angle of its cell style
+
+It was read past, and written as 0.
+
+Ported from acadrust 734f5561 (#1593).
+---
+ src/document/handle_usage/objects.rs |  1 +
+ src/objects/table_style.rs           |  8 ++++
+ tests/table_style_row_rotation.rs    | 71 ++++++++++++++++++++++++++++
+ 3 files changed, 80 insertions(+)
+ create mode 100644 tests/table_style_row_rotation.rs
+
+diff --git a/src/document/handle_usage/objects.rs b/src/document/handle_usage/objects.rs
+index de68df9..266d7d4 100644
+--- a/src/document/handle_usage/objects.rs
++++ b/src/document/handle_usage/objects.rs
+@@ -487,6 +487,7 @@ pub(super) fn visit(key: Handle, o: &ObjectType, u: &mut HandleUsage) -> Result<
+                     data_type: _,
+                     unit_type: _,
+                     format_string: _,
++                    rotation: _,
+                     left_border: _,
+                     right_border: _,
+                     top_border: _,
+diff --git a/src/objects/table_style.rs b/src/objects/table_style.rs
+index 0bd60c5..c3cd749 100644
+--- a/src/objects/table_style.rs
++++ b/src/objects/table_style.rs
+@@ -337,6 +337,11 @@ pub struct RowCellStyle {
+     /// DXF code: 1
+     pub format_string: String,
+ 
++    /// Text angle in radians: the rotation of the R2010+ cell style's
++    /// content format (the table style dialog's "Text angle").
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub rotation: f64,
++
+     // Borders
+     /// Left border.
+     pub left_border: TableCellBorder,
+@@ -366,6 +371,7 @@ impl RowCellStyle {
+             data_type: 512,
+             unit_type: 0,
+             format_string: String::new(),
++            rotation: 0.0,
+             left_border: TableCellBorder::new(),
+             right_border: TableCellBorder::new(),
+             top_border: TableCellBorder::new(),
+@@ -654,6 +660,7 @@ pub(crate) fn row_cell_style(
+             value_data_type: row.data_type,
+             value_unit_type: row.unit_type,
+             value_format_string: row.format_string.clone(),
++            rotation: row.rotation,
+             block_scale: 1.0,
+             cell_alignment: row.alignment as i32,
+             content_color: row.text_color,
+@@ -679,6 +686,7 @@ pub(crate) fn apply_cell_style_to_row(row: &mut RowCellStyle, style: &TableCellS
+     row.data_type = format.value_data_type;
+     row.unit_type = format.value_unit_type;
+     row.format_string = format.value_format_string.clone();
++    row.rotation = format.rotation;
+     row.alignment = CellAlignment::from(format.cell_alignment as i16);
+     row.text_color = format.content_color;
+     row.text_style_handle = (!format.text_style.is_null()).then_some(format.text_style);
+diff --git a/tests/table_style_row_rotation.rs b/tests/table_style_row_rotation.rs
+new file mode 100644
+index 0000000..80e02d6
+--- /dev/null
++++ b/tests/table_style_row_rotation.rs
+@@ -0,0 +1,71 @@
++//! A table style row keeps the text angle of its cell style.
++//!
++//! AutoCAD's "Text angle" of a table style lives in the content format of the
++//! R2010+ cell style. A style edited through its rows (the model older formats
++//! use, and the one the writer rebuilds the cell styles from) lost the angle.
++
++use std::io::Cursor;
++
++use acadrust::objects::ObjectType;
++use acadrust::types::DxfVersion;
++use acadrust::{CadDocument, DwgReader, DwgWriter};
++
++fn standard(document: &mut CadDocument) -> &mut acadrust::objects::TableStyle {
++    document
++        .objects
++        .values_mut()
++        .find_map(|object| match object {
++            ObjectType::TableStyle(style) if style.name == "Standard" => Some(style),
++            _ => None,
++        })
++        .expect("Standard table style")
++}
++
++fn data_angle(document: &CadDocument) -> f64 {
++    document
++        .objects
++        .values()
++        .find_map(|object| match object {
++            ObjectType::TableStyle(style) if style.name == "Standard" => Some(style),
++            _ => None,
++        })
++        .and_then(|style| style.modern_overrides.iter().find(|(_, s)| s.name == "_DATA"))
++        .map(|(_, s)| s.cell_style.content_format.rotation)
++        .expect("_DATA cell style")
++}
++
++fn save_and_read(document: &CadDocument) -> CadDocument {
++    let bytes = DwgWriter::write_to_vec(document).expect("write DWG");
++    DwgReader::from_stream(Cursor::new(bytes))
++        .read()
++        .expect("read DWG")
++}
++
++#[test]
++fn row_style_built_from_a_rotated_cell_style_keeps_the_angle() {
++    // read from a file, as a style of AutoCAD's is: its cell styles are there
++    let mut document = save_and_read(&CadDocument::with_version(DxfVersion::AC1032));
++    let angle = std::f64::consts::FRAC_PI_2;
++    let style = standard(&mut document);
++
++    // the cell style a user turned by 90 degrees, as AutoCAD stores it
++    let mut turned = style
++        .modern_overrides
++        .iter()
++        .find(|(_, s)| s.name == "_DATA")
++        .map(|(_, s)| s.clone())
++        .expect("_DATA cell style");
++    turned.cell_style.content_format.rotation = angle;
++
++    // edited through the rows: the cell styles are made again from them
++    style.data_row_style = turned.cell_style.to_row_style();
++    style.modern_style = None;
++    style.modern_overrides.clear();
++
++    let back = save_and_read(&document);
++    assert!(
++        (data_angle(&back) - angle).abs() < 1e-9,
++        "the text angle of the data row is lost: {}",
++        data_angle(&back)
++    );
++}

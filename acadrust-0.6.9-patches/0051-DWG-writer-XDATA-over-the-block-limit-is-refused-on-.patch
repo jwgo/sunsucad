@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sudheerprince <55078322+sudheerprince@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:44:24 +0900
+Subject: [PATCH] DWG writer: XDATA over the block limit is refused on objects
+ too
+
+Extended data of an application on a table record, a dictionary or another object over 32,767 bytes was left out of the
+file and nobody was told; on entities it is an error since #842.
+
+Ported from acadrust 15ecdcaf (#850).
+---
+ src/io/dwg/dwg_writer.rs             | 15 ++++--
+ tests/object_xdata_dwg_size_limit.rs | 74 ++++++++++++++++++++++++++++
+ 2 files changed, 84 insertions(+), 5 deletions(-)
+ create mode 100644 tests/object_xdata_dwg_size_limit.rs
+
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index 19e5638..a787cec 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -324,8 +324,8 @@ fn validate_xdata_sizes(document: &CadDocument) -> Result<()> {
+     let wide = document.version >= DxfVersion::AC1021;
+     let code_page = crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page);
+     let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
+-    let check = |common: &crate::entities::EntityCommon| -> Result<()> {
+-        for record in common.extended_data.records() {
++    let check = |handle: Handle, xdata: &crate::xdata::ExtendedData| -> Result<()> {
++        for record in xdata.records() {
+             let bytes = crate::io::dwg::eed_codec::encode_values_with_encoding(
+                 wide,
+                 &record.values,
+@@ -337,7 +337,7 @@ fn validate_xdata_sizes(document: &CadDocument) -> Result<()> {
+                 return Err(DxfError::Encoding(format!(
+                     "XDATA of {} on {} encodes to {} bytes; a DWG XDATA block holds at most {}",
+                     record.application_name,
+-                    common.handle,
++                    handle,
+                     bytes.len(),
+                     i16::MAX
+                 )));
+@@ -346,13 +346,18 @@ fn validate_xdata_sizes(document: &CadDocument) -> Result<()> {
+         Ok(())
+     };
+     for entity in document.entities() {
+-        check(entity.common())?;
++        let common = entity.common();
++        check(common.handle, &common.extended_data)?;
+         if let crate::entities::EntityType::Insert(insert) = entity {
+             for attribute in &insert.attributes {
+-                check(&attribute.common)?;
++                check(attribute.common.handle, &attribute.common.extended_data)?;
+             }
+         }
+     }
++    // Table records, dictionaries and other non-entity objects (#849).
++    for (handle, xdata) in &document.object_xdata {
++        check(*handle, xdata)?;
++    }
+     Ok(())
+ }
+ 
+diff --git a/tests/object_xdata_dwg_size_limit.rs b/tests/object_xdata_dwg_size_limit.rs
+new file mode 100644
+index 0000000..560456a
+--- /dev/null
++++ b/tests/object_xdata_dwg_size_limit.rs
+@@ -0,0 +1,74 @@
++//! Follow-up to #842 for XDATA on non-entity objects (table records, dictionaries and the like, held in
++//! `CadDocument::object_xdata`). One application's XDATA block holds at most 32,767 bytes in DWG; a larger record
++//! must be reported by the write, not left out of the file. A record under the limit is written unchanged.
++
++use std::io::Cursor;
++
++use acadrust::tables::AppId;
++use acadrust::types::{DxfVersion, Handle};
++use acadrust::xdata::{ExtendedDataRecord, XDataValue};
++use acadrust::{CadDocument, DwgReader, DwgWriter};
++
++const APP: &str = "ACME_BIG";
++
++/// A drawing whose layer "0" carries `strings` XDATA strings of 100 characters each.
++fn drawing(version: DxfVersion, strings: usize) -> (CadDocument, Handle) {
++    let mut doc = CadDocument::new();
++    doc.version = version;
++    doc.app_ids.add(AppId::new(APP)).unwrap();
++    let layer = doc.layers.get("0").unwrap().handle;
++    let mut record = ExtendedDataRecord::new(APP);
++    for i in 0..strings {
++        record.add_value(XDataValue::String(format!("{i:06}{}", "x".repeat(94))));
++    }
++    doc.set_object_xdata_record(layer, record);
++    (doc, layer)
++}
++
++fn write(doc: &CadDocument) -> acadrust::Result<Vec<u8>> {
++    let mut out = Cursor::new(Vec::new());
++    DwgWriter::write_to_writer(&mut out, doc)?;
++    Ok(out.into_inner())
++}
++
++fn layer_xdata_len(bytes: Vec<u8>) -> Option<usize> {
++    let back = DwgReader::from_stream(Cursor::new(bytes)).read().unwrap();
++    let layer = back.layers.get("0").unwrap().handle;
++    let len = back
++        .object_xdata(layer)
++        .and_then(|xdata| xdata.get_record(APP))
++        .map(|record| record.values.len());
++    len
++}
++
++#[test]
++fn object_xdata_over_the_dwg_block_limit_is_reported_not_dropped() {
++    // 400 strings of 100 characters: about 41 KB as code-page text, about 81 KB as UTF-16
++    for version in [DxfVersion::AC1018, DxfVersion::AC1032] {
++        let (doc, layer) = drawing(version, 400);
++        match write(&doc) {
++            Ok(bytes) => panic!(
++                "{version:?}: the write succeeded and layer 0 has {:?} of 400 values for {APP}",
++                layer_xdata_len(bytes)
++            ),
++            Err(e) => {
++                let message = e.to_string();
++                assert!(message.contains(APP), "{version:?}: the error names the application: {message}");
++                assert!(
++                    message.contains(&layer.to_string()),
++                    "{version:?}: the error names the layer's handle {layer}: {message}"
++                );
++            }
++        }
++    }
++}
++
++#[test]
++fn object_xdata_under_the_dwg_block_limit_is_written_unchanged() {
++    // 100 strings: about 10 KB as code-page text, about 20 KB as UTF-16
++    for version in [DxfVersion::AC1018, DxfVersion::AC1032] {
++        let (doc, _) = drawing(version, 100);
++        let bytes = write(&doc).unwrap_or_else(|e| panic!("{version:?}: {e}"));
++        assert_eq!(layer_xdata_len(bytes), Some(100), "{version:?}");
++    }
++}

@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alberto Crespo <17594428+acsgh@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:47:26 +0900
+Subject: [PATCH] The current named plot style is kept
+
+In a drawing with named plot styles the header points at the current one. The pointer was read past and written as
+null; a DXF did not have it. One that is not in the file any more falls back to ByLayer.
+
+Ported from acadrust 10ab6586 (#1299).
+---
+ src/document.rs                               |  7 +-
+ src/document/handle_usage/tables.rs           |  2 +
+ .../dwg/dwg_stream_readers/header_reader.rs   |  2 +-
+ .../dwg/dwg_stream_writers/header_writer.rs   |  2 +-
+ src/io/dwg/dwg_writer.rs                      |  7 ++
+ src/io/dxf/reader/section_reader.rs           |  6 ++
+ src/io/dxf/writer/section_writer.rs           |  8 +++
+ tests/current_plotstyle_handle.rs             | 68 +++++++++++++++++++
+ 8 files changed, 99 insertions(+), 3 deletions(-)
+ create mode 100644 tests/current_plotstyle_handle.rs
+
+diff --git a/src/document.rs b/src/document.rs
+index cd6bef1..f684a3f 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -495,8 +495,12 @@ pub struct HeaderVariables {
+     pub current_entity_color: Color,
+     /// CELWEIGHT - Current line weight
+     pub current_line_weight: i16,
+-    /// CEPSNTYPE - Current plot style name type
++    /// CEPSNTYPE - Current plot style name type (0 ByLayer, 1 ByBlock,
++    /// 2 the dictionary default, 3 the style in `current_plotstyle_handle`)
+     pub current_plotstyle_type: i16,
++    /// CEPSNID - The current plot style when CEPSNTYPE is 3: a placeholder
++    /// in the ACAD_PLOTSTYLENAME dictionary
++    pub current_plotstyle_handle: Handle,
+     /// ENDCAPS - Line end cap style
+     pub end_caps: i16,
+     /// JOINSTYLE - Line join style
+@@ -1028,6 +1032,7 @@ impl Default for HeaderVariables {
+             current_entity_color: Color::ByLayer,
+             current_line_weight: -1, // ByLayer
+             current_plotstyle_type: 0,
++            current_plotstyle_handle: Handle::NULL,
+             end_caps: 0,
+             join_style: 0,
+             lineweight_display: false,
+diff --git a/src/document/handle_usage/tables.rs b/src/document/handle_usage/tables.rs
+index f547f2f..869dea7 100644
+--- a/src/document/handle_usage/tables.rs
++++ b/src/document/handle_usage/tables.rs
+@@ -145,6 +145,7 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
+         current_entity_color: _,
+         current_line_weight: _,
+         current_plotstyle_type: _,
++        current_plotstyle_handle: _,
+         end_caps: _,
+         join_style: _,
+         lineweight_display: _,
+@@ -322,6 +323,7 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
+     u.protect(h.current_dimstyle_handle);
+     u.protect(h.current_multiline_style_handle);
+     u.protect(h.current_material_handle);
++    u.protect(h.current_plotstyle_handle);
+     u.protect(h.dim_text_style_handle);
+     u.protect(h.dim_linetype_handle);
+     u.protect(h.dim_linetype1_handle);
+diff --git a/src/io/dwg/dwg_stream_readers/header_reader.rs b/src/io/dwg/dwg_stream_readers/header_reader.rs
+index d96d964..bd85dfa 100644
+--- a/src/io/dwg/dwg_stream_readers/header_reader.rs
++++ b/src/io/dwg/dwg_stream_readers/header_reader.rs
+@@ -788,7 +788,7 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
+         h.current_plotstyle_type = r.read_bit_short();
+ 
+         if h.current_plotstyle_type == 3 {
+-            let _ = r.read_handle(); // CPSNID
++            h.current_plotstyle_handle = Handle::new(r.read_handle()); // CPSNID
+         }
+ 
+         h.fingerprint_guid = r.read_variable_text();
+diff --git a/src/io/dwg/dwg_stream_writers/header_writer.rs b/src/io/dwg/dwg_stream_writers/header_writer.rs
+index d1c4627..35803d4 100644
+--- a/src/io/dwg/dwg_stream_writers/header_writer.rs
++++ b/src/io/dwg/dwg_stream_writers/header_writer.rs
+@@ -855,7 +855,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
+ 
+         if h.current_plotstyle_type == 3 {
+             // CPSNID (only if CEPSNTYPE == 3/ByObjectId)
+-            w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL);
++            w.write_handle_ref(DwgReferenceType::HardPointer, h.current_plotstyle_handle);
+         }
+ 
+         w.write_variable_text(&h.fingerprint_guid);
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index cc4da74..480f0ec 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -2099,6 +2099,13 @@ fn prepare_header(
+         }
+     }
+ 
++    // CPSNID names a plot style placeholder; when it isn't written, new
++    // objects go back to ByLayer rather than pointing at nothing.
++    if h.current_plotstyle_type == 3 && !emitted(h.current_plotstyle_handle) {
++        h.current_plotstyle_handle = Handle::NULL;
++        h.current_plotstyle_type = 0;
++    }
++
+     // R2007+: current_material_handle — validate against emitted objects.
+     // Unsupported raw materials may be dropped during a version conversion.
+     {
+diff --git a/src/io/dxf/reader/section_reader.rs b/src/io/dxf/reader/section_reader.rs
+index 69abe30..f85a752 100644
+--- a/src/io/dxf/reader/section_reader.rs
++++ b/src/io/dxf/reader/section_reader.rs
+@@ -2712,6 +2712,12 @@ impl<'a> SectionReader<'a> {
+                         }
+                     }
+                 }
++                "$CEPSNID" => {
++                    if let Some(p) = self.reader.read_pair()? {
++                        hdr.current_plotstyle_handle =
++                            p.as_handle().map(Handle::new).unwrap_or(Handle::NULL);
++                    }
++                }
+                 "$ENDCAPS" => {
+                     if let Some(p) = self.reader.read_pair()? {
+                         if let Some(v) = p.as_i16() {
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index de64866..984aaa5 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -1149,6 +1149,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+                 self.write_header_variable(name, |w| w.write_i16(*code, *value))?;
+             }
+         }
++        if version >= DxfVersion::AC1015
++            && hdr.current_plotstyle_type == 3
++            && self.valid_handles.contains(&hdr.current_plotstyle_handle)
++        {
++            self.write_header_variable("$CEPSNID", |w| {
++                w.write_handle(390, hdr.current_plotstyle_handle)
++            })?;
++        }
+         let reals: &[(&str, f64, DxfVersion)] = &[
+             ("$TDUSRTIMER", hdr.user_elapsed_time, DxfVersion::AC1012),
+             ("$CHAMFERC", hdr.chamfer_length, DxfVersion::AC1012),
+diff --git a/tests/current_plotstyle_handle.rs b/tests/current_plotstyle_handle.rs
+new file mode 100644
+index 0000000..dcd6202
+--- /dev/null
++++ b/tests/current_plotstyle_handle.rs
+@@ -0,0 +1,68 @@
++//! The current named plot style (CEPSNTYPE 3 and CPSNID, DXF `$CEPSNID`)
++//! survives DXF and DWG; a handle that names nothing falls back to ByLayer.
++
++use acadrust::objects::ObjectType;
++use acadrust::types::DxfVersion;
++use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter, Handle};
++use std::io::Cursor;
++
++/// The ACAD_PLOTSTYLENAME entry `name` of a drawing.
++fn style(doc: &CadDocument, name: &str) -> Handle {
++    match doc.objects.get(&doc.header.acad_plotstylename_dict_handle) {
++        Some(ObjectType::DictionaryWithDefault(d)) => d
++            .entries
++            .iter()
++            .find(|(n, _)| n == name)
++            .map(|(_, h)| *h)
++            .expect("style"),
++        other => panic!("ACAD_PLOTSTYLENAME: {other:?}"),
++    }
++}
++
++fn named() -> CadDocument {
++    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
++    doc.header.plotstyle_mode = false;
++    doc.header.current_plotstyle_type = 3;
++    doc.header.current_plotstyle_handle = style(&doc, "Normal");
++    doc
++}
++
++fn check(read: &CadDocument, what: &str) {
++    assert_eq!(read.header.current_plotstyle_type, 3, "{what}");
++    assert!(!read.header.current_plotstyle_handle.is_null(), "{what}");
++    assert_eq!(
++        read.header.current_plotstyle_handle,
++        style(read, "Normal"),
++        "{what}"
++    );
++}
++
++#[test]
++fn current_plotstyle_round_trips_dxf_and_dwg() {
++    let doc = named();
++    let dxf = DxfWriter::new(&doc).write_to_vec().unwrap();
++    let text = String::from_utf8_lossy(&dxf);
++    assert!(text.contains("$CEPSNID"), "the DXF names it");
++    let read = DxfReader::from_reader(Cursor::new(dxf))
++        .unwrap()
++        .read()
++        .unwrap();
++    check(&read, "dxf");
++    let dwg = DwgWriter::write_to_vec(&doc).unwrap();
++    let read = DwgReader::from_stream(Cursor::new(dwg)).read().unwrap();
++    check(&read, "dwg");
++    // Read from DWG and written again.
++    let dwg = DwgWriter::write_to_vec(&read).unwrap();
++    let again = DwgReader::from_stream(Cursor::new(dwg)).read().unwrap();
++    check(&again, "dwg twice");
++}
++
++#[test]
++fn dangling_current_plotstyle_falls_back_to_bylayer() {
++    let mut doc = named();
++    doc.header.current_plotstyle_handle = Handle::new(0xFFFF_FF);
++    let dwg = DwgWriter::write_to_vec(&doc).unwrap();
++    let read = DwgReader::from_stream(Cursor::new(dwg)).read().unwrap();
++    assert_eq!(read.header.current_plotstyle_type, 0);
++    assert!(read.header.current_plotstyle_handle.is_null());
++}

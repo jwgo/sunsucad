@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lipanconjured <lipanconjured@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:45:53 +0900
+Subject: [PATCH] DWG: the header keeps which UCS is current
+
+Both UCSNAME handles were read past and written as null.
+
+Ported from acadrust cfaa0a89 (#951).
+---
+ src/document.rs                               |  8 ++
+ src/document/handle_usage/tables.rs           |  4 +
+ src/io/dwg/dwg_reader.rs                      | 18 +++++
+ .../dwg/dwg_stream_readers/header_reader.rs   |  4 +-
+ .../dwg/dwg_stream_writers/header_writer.rs   |  4 +-
+ src/io/dwg/dwg_writer.rs                      | 18 +++++
+ tests/dwg_header_ucs_names.rs                 | 76 +++++++++++++++++++
+ 7 files changed, 128 insertions(+), 4 deletions(-)
+ create mode 100644 tests/dwg_header_ucs_names.rs
+
+diff --git a/src/document.rs b/src/document.rs
+index 7f5f48c..cd6bef1 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -694,6 +694,12 @@ pub struct HeaderVariables {
+     pub paper_ucs_ortho_view: i16,
+     /// PUCSBASE - name of the UCS the paper space orthographic origins are relative to
+     pub paper_ucs_base: String,
++    /// UCSNAME (MSPACE) - handle of the UCS record `model_space_ucs_name` names.
++    /// A DWG stores this handle; the DWG writer sets it from the name.
++    pub model_space_ucs_handle: Handle,
++    /// UCSNAME (PSPACE) - handle of the UCS record `paper_space_ucs_name` names.
++    /// A DWG stores this handle; the DWG writer sets it from the name.
++    pub paper_space_ucs_handle: Handle,
+ 
+     // ==================== Handles/References ====================
+     /// HANDSEED - Next available handle
+@@ -1125,6 +1131,8 @@ impl Default for HeaderVariables {
+             paper_ucs_ortho_ref: Handle::NULL,
+             paper_ucs_ortho_view: 0,
+             paper_ucs_base: String::new(),
++            model_space_ucs_handle: Handle::NULL,
++            paper_space_ucs_handle: Handle::NULL,
+ 
+             // Handles
+             handle_seed: 1,
+diff --git a/src/document/handle_usage/tables.rs b/src/document/handle_usage/tables.rs
+index 3078cda..f547f2f 100644
+--- a/src/document/handle_usage/tables.rs
++++ b/src/document/handle_usage/tables.rs
+@@ -240,6 +240,8 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
+         paper_ucs_ortho_ref: _,
+         paper_ucs_ortho_view: _,
+         paper_ucs_base: _,
++        model_space_ucs_handle: _,
++        paper_space_ucs_handle: _,
+         handle_seed: _,
+         current_layer_handle: _,
+         current_text_style_handle: _,
+@@ -312,6 +314,8 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
+     } = h;
+     u.protect(h.ucs_ortho_ref);
+     u.protect(h.paper_ucs_ortho_ref);
++    u.protect(h.model_space_ucs_handle);
++    u.protect(h.paper_space_ucs_handle);
+     u.protect(h.current_layer_handle);
+     u.protect(h.current_text_style_handle);
+     u.protect(h.current_linetype_handle);
+diff --git a/src/io/dwg/dwg_reader.rs b/src/io/dwg/dwg_reader.rs
+index 23a3c6e..3ccea6f 100644
+--- a/src/io/dwg/dwg_reader.rs
++++ b/src/io/dwg/dwg_reader.rs
+@@ -1253,6 +1253,7 @@ impl<R: Read + Seek> DwgReader<R> {
+         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.read_drawing(visit))) {
+             Ok(result) => result.map(|mut outcome| {
+                 current_style_names(&mut outcome.document);
++                current_ucs_names(&mut outcome.document);
+                 outcome
+             }),
+             Err(payload) => Err(DxfError::Parse(format!(
+@@ -4583,6 +4584,23 @@ fn current_style_names(doc: &mut crate::document::CadDocument) {
+     }
+ }
+ 
++/// The current model and paper space UCS names from the header's UCSNAME
++/// handles: a DWG stores only the handles of the named UCS records.
++fn current_ucs_names(doc: &mut crate::document::CadDocument) {
++    let name = |doc: &crate::document::CadDocument, handle: crate::types::Handle| {
++        doc.ucss
++            .iter()
++            .find(|u| !handle.is_null() && u.handle == handle)
++            .map(|u| u.name.clone())
++    };
++    if let Some(n) = name(doc, doc.header.model_space_ucs_handle) {
++        doc.header.model_space_ucs_name = n;
++    }
++    if let Some(n) = name(doc, doc.header.paper_space_ucs_handle) {
++        doc.header.paper_space_ucs_name = n;
++    }
++}
++
+ #[cfg(test)]
+ mod roundtrip_gradient_tests {
+     use super::recover_roundtrip_gradients;
+diff --git a/src/io/dwg/dwg_stream_readers/header_reader.rs b/src/io/dwg/dwg_stream_readers/header_reader.rs
+index 1faec81..d96d964 100644
+--- a/src/io/dwg/dwg_stream_readers/header_reader.rs
++++ b/src/io/dwg/dwg_stream_readers/header_reader.rs
+@@ -515,7 +515,7 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
+     h.paper_space_ucs_y_axis = r.read_3bit_double();
+ 
+     // UCSNAME (PSPACE)
+-    let _ = r.read_handle();
++    h.paper_space_ucs_handle = Handle::new(r.read_handle());
+ 
+     if r2000_plus(v) {
+         h.paper_ucs_ortho_ref = Handle::new(r.read_handle());
+@@ -540,7 +540,7 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
+     h.model_space_ucs_y_axis = r.read_3bit_double();
+ 
+     // UCSNAME (MSPACE)
+-    let _ = r.read_handle();
++    h.model_space_ucs_handle = Handle::new(r.read_handle());
+ 
+     if r2000_plus(v) {
+         h.ucs_ortho_ref = Handle::new(r.read_handle());
+diff --git a/src/io/dwg/dwg_stream_writers/header_writer.rs b/src/io/dwg/dwg_stream_writers/header_writer.rs
+index 9f007a6..d1c4627 100644
+--- a/src/io/dwg/dwg_stream_writers/header_writer.rs
++++ b/src/io/dwg/dwg_stream_writers/header_writer.rs
+@@ -551,7 +551,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
+     w.write_3bit_double(h.paper_space_ucs_y_axis);
+ 
+     // UCSNAME (PSPACE)
+-    w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL);
++    w.write_handle_ref(DwgReferenceType::HardPointer, h.paper_space_ucs_handle);
+ 
+     if r2000_plus(v) {
+         // PUCSORTHOREF
+@@ -578,7 +578,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
+     w.write_3bit_double(h.model_space_ucs_y_axis);
+ 
+     // UCSNAME (MSPACE)
+-    w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL);
++    w.write_handle_ref(DwgReferenceType::HardPointer, h.model_space_ucs_handle);
+ 
+     if r2000_plus(v) {
+         // UCSORTHOREF
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index a787cec..df29bfc 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -2048,6 +2048,24 @@ fn prepare_header(
+         }
+     }
+ 
++    // ── Current named UCS (UCSNAME) from its name ──
++    // The document keeps the model and paper space UCS by name ($UCSNAME,
++    // $PUCSNAME); a DWG stores the UCS record's handle, null when unnamed.
++    {
++        let named_ucs = |name: &str| -> Handle {
++            if name.is_empty() {
++                return Handle::NULL;
++            }
++            document
++                .ucss
++                .get(name)
++                .map(|u| u.handle)
++                .unwrap_or(Handle::NULL)
++        };
++        h.model_space_ucs_handle = named_ucs(&h.model_space_ucs_name);
++        h.paper_space_ucs_handle = named_ucs(&h.paper_space_ucs_name);
++    }
++
+     // ── Resolve and validate dim linetype handles against actual linetypes ──
+     // DXF names them and a DWG stores their handles, so a null or dangling
+     // handle takes the handle of the linetype the name gives.
+diff --git a/tests/dwg_header_ucs_names.rs b/tests/dwg_header_ucs_names.rs
+new file mode 100644
+index 0000000..844e5ce
+--- /dev/null
++++ b/tests/dwg_header_ucs_names.rs
+@@ -0,0 +1,76 @@
++//! The DWG header holds the current named UCS of model space and of paper
++//! space as handles to UCS table records (UCSNAME (MSPACE) and UCSNAME
++//! (PSPACE)). The document keeps them as names (`model_space_ucs_name`,
++//! `paper_space_ucs_name`, `$UCSNAME` and `$PUCSNAME` in DXF), so a DWG
++//! write must give the named record's handle and a DWG read must give the
++//! record's name back.
++
++use std::io::Cursor;
++
++use acadrust::{CadDocument, DwgReader, DwgWriter, DxfVersion, Ucs};
++
++const VERSIONS: [DxfVersion; 4] = [
++    DxfVersion::AC1015,
++    DxfVersion::AC1018,
++    DxfVersion::AC1024,
++    DxfVersion::AC1032,
++];
++
++/// A document at `version` with two named UCS records, "U1" and "U2".
++fn document(version: DxfVersion) -> CadDocument {
++    let mut doc = CadDocument::with_version(version);
++    doc.ucss.add(Ucs::new("U1")).unwrap();
++    doc.ucss.add(Ucs::new("U2")).unwrap();
++    doc.assign_table_entry_handles();
++    doc
++}
++
++fn dwg_roundtrip(doc: &CadDocument) -> CadDocument {
++    let bytes = DwgWriter::write_to_vec(doc).expect("DWG write");
++    DwgReader::from_stream(Cursor::new(bytes))
++        .read()
++        .expect("DWG read")
++}
++
++#[test]
++fn dwg_keeps_the_model_space_ucs_name() {
++    for version in VERSIONS {
++        let mut doc = document(version);
++        doc.header.model_space_ucs_name = "U1".to_string();
++        let read = dwg_roundtrip(&doc);
++        assert_eq!(read.header.model_space_ucs_name, "U1", "{version:?}");
++        assert!(read.header.paper_space_ucs_name.is_empty(), "{version:?}");
++    }
++}
++
++#[test]
++fn dwg_keeps_the_paper_space_ucs_name() {
++    for version in VERSIONS {
++        let mut doc = document(version);
++        doc.header.paper_space_ucs_name = "U2".to_string();
++        let read = dwg_roundtrip(&doc);
++        assert_eq!(read.header.paper_space_ucs_name, "U2", "{version:?}");
++        assert!(read.header.model_space_ucs_name.is_empty(), "{version:?}");
++    }
++}
++
++#[test]
++fn dwg_to_dwg_keeps_both_ucs_names() {
++    let mut doc = document(DxfVersion::AC1032);
++    doc.header.model_space_ucs_name = "U2".to_string();
++    doc.header.paper_space_ucs_name = "U1".to_string();
++    let twice = dwg_roundtrip(&dwg_roundtrip(&doc));
++    assert_eq!(twice.header.model_space_ucs_name, "U2");
++    assert_eq!(twice.header.paper_space_ucs_name, "U1");
++}
++
++#[test]
++fn a_ucs_name_with_no_record_reads_back_empty() {
++    for version in VERSIONS {
++        let mut doc = document(version);
++        doc.header.model_space_ucs_name = "MISSING".to_string();
++        let read = dwg_roundtrip(&doc);
++        assert!(read.header.model_space_ucs_name.is_empty(), "{version:?}");
++        assert!(read.header.paper_space_ucs_name.is_empty(), "{version:?}");
++    }
++}

@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: newwo <daugf2527@gmail.com>
+Date: Sat, 26 Dec 2026 03:55:16 +0900
+Subject: [PATCH] DWG from 2004: an entity a block does not list is not drawn
+ with it
+
+The object map can still hold what an edit replaced, with its old owner. A block lists its own entities from 2004
+on, and only those belong to it; the rest was put into the block and drawn. Upstream also writes such records back
+(#1143 and the second half of #1678); a drawing that goes through a DXF, as here, cannot carry them.
+
+Ported in part from acadrust 1c22d919 (#1678).
+---
+ src/io/dwg/dwg_document_builder.rs | 77 +++++++++++++++++++++++++++++-
+ src/io/dwg/mod.rs                  | 14 ++++++
+ 2 files changed, 90 insertions(+), 1 deletion(-)
+
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index 5478632..d17a8b3 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -4298,9 +4298,10 @@ impl DwgDocumentBuilder {
+             (&mut document.block_records, &document.block_entity_handles);
+         for record in block_records.iter_mut() {
+             let mut handles = by_owner.remove(&record.handle).unwrap_or_default();
++            let explicit = super::explicit_definition(document.dwg_source_version, record);
+             if let Some(canonical) = canonical_block_order
+                 .get(&record.handle)
+-                .filter(|canonical| !canonical.is_empty())
++                .filter(|list| explicit || !list.is_empty())
+             {
+                 let order: foldhash::HashMap<Handle, usize> = canonical
+                     .iter()
+@@ -4308,6 +4309,11 @@ impl DwgDocumentBuilder {
+                     .enumerate()
+                     .map(|(index, handle)| (handle, index))
+                     .collect();
++                // The handle map can still contain superseded geometry with
++                // a live owner. Only the header makes it a drawable member.
++                if explicit {
++                    handles.retain(|handle| order.contains_key(handle));
++                }
+                 handles.sort_by_key(|handle| order.get(handle).copied().unwrap_or(usize::MAX));
+             } else if let Some(order) = source_record_order {
+                 handles.sort_by_key(|handle| order.get(handle).copied().unwrap_or(usize::MAX));
+@@ -8616,6 +8622,75 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn dwg_block_membership_does_not_promote_unlisted_owner_records() {
++        use crate::tables::BlockRecord;
++        use crate::types::DxfVersion;
++        use crate::{DwgReader, DwgWriter};
++
++        let mut doc = CadDocument::new();
++        doc.version = DxfVersion::AC1032;
++        doc.dwg_source_version = Some(doc.version);
++        let mut block = BlockRecord::new("PART");
++        let owner = doc.allocate_handle();
++        block.handle = owner;
++        block.block_entity_handle = doc.allocate_handle();
++        block.block_end_handle = doc.allocate_handle();
++        doc.block_records.add(block).unwrap();
++
++        // Three coincident lines share a valid owner. Only two are listed.
++        let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
++        line.common.owner_handle = owner;
++        let [a, stale, b] = std::array::from_fn(|_| {
++            doc.add_loaded_entity(EntityType::Line(line.clone()))
++        });
++        doc.block_entity_handles.insert(owner, vec![b, a]);
++        let mut owners = HashMap::default();
++        owners.insert(a, owner);
++        owners.insert(b, owner);
++
++        DwgDocumentBuilder::rebuild_block_membership(&mut doc, Some(&owners), None);
++        assert_eq!(doc.block_records.get("PART").unwrap().entity_handles, [b, a]);
++        // Missing-block repair can run this a second time without the reverse map.
++        DwgDocumentBuilder::rebuild_block_membership(&mut doc, None, None);
++        assert_eq!(doc.block_records.get("PART").unwrap().entity_handles, [b, a]);
++        assert!(doc.get_entity(stale).is_some());
++
++        let bytes = DwgWriter::write_to_vec(&doc).unwrap();
++        let saved = DwgReader::from_stream(std::io::Cursor::new(bytes)).read().unwrap();
++        assert_eq!(saved.block_records.get("PART").unwrap().entity_handles, [b, a]);
++        // No block lists it, so no file does either.
++        assert!(saved.get_entity(stale).is_none());
++    }
++
++    #[test]
++    fn empty_definition_is_explicit_only_for_modern_local_blocks() {
++        use crate::tables::BlockRecord;
++        use crate::types::DxfVersion;
++
++        for (version, xref, listed) in [
++            (DxfVersion::AC1015, false, true),
++            (DxfVersion::AC1018, true, true),
++            (DxfVersion::AC1018, false, false),
++        ] {
++            let mut doc = CadDocument::with_version(version);
++            doc.dwg_source_version = Some(version);
++            let mut block = BlockRecord::new("EMPTY");
++            let owner = doc.allocate_handle();
++            block.handle = owner;
++            block.flags.is_xref = xref;
++            doc.block_records.add(block).unwrap();
++            doc.block_entity_handles.insert(owner, Vec::new());
++            let mut line = Line::new();
++            line.common.owner_handle = owner;
++            let h = doc.add_loaded_entity(EntityType::Line(line));
++            DwgDocumentBuilder::rebuild_block_membership(&mut doc, None, None);
++            let members = &doc.block_records.get("EMPTY").unwrap().entity_handles;
++            assert_eq!(members.contains(&h), listed);
++            assert!(doc.get_entity(h).is_some());
++        }
++    }
++
+     #[test]
+     fn missing_non_null_owner_is_left_out_of_block_membership() {
+         let mut document = CadDocument::new();
+diff --git a/src/io/dwg/mod.rs b/src/io/dwg/mod.rs
+index 828ed23..c3598bf 100644
+--- a/src/io/dwg/mod.rs
++++ b/src/io/dwg/mod.rs
+@@ -110,3 +110,17 @@ pub(crate) fn sab_fingerprint<'a>(
+     fingerprint
+ }
+ pub use file_headers::{DwgFileHeaderWriterAC15, DwgFileHeaderWriterAC18};
++
++/// R2004+ regular block definitions have an explicit owned-object array.
++/// Layouts also use entity modes, and xrefs have no owned-object count.
++fn explicit_definition(
++    source: Option<crate::types::DxfVersion>,
++    block: &crate::tables::BlockRecord,
++) -> bool {
++    source.is_some_and(|version| version >= crate::types::DxfVersion::AC1018)
++        && !block.is_model_space()
++        && !block.is_paper_space()
++        && !block.is_layout()
++        && !block.flags.is_xref
++        && !block.flags.is_xref_overlay
++}

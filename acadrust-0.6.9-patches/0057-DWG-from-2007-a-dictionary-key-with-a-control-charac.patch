@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: newwo <daugf2527@gmail.com>
+Date: Sat, 26 Dec 2026 03:46:08 +0900
+Subject: [PATCH] DWG from 2007: a dictionary key with a control character is
+ read whole
+
+The key was cut at the first control character, so two entries that differ after it became one, and one of the objects
+was lost. Only the older versions, whose keys come with rubbish after them, are still cut.
+
+Ported from acadrust 9aaf0f94 (#1705).
+---
+ .../object_reader/objects.rs                  | 30 ++++-----
+ tests/dwg_unicode_dictionary_keys.rs          | 64 +++++++++++++++++++
+ 2 files changed, 76 insertions(+), 18 deletions(-)
+ create mode 100644 tests/dwg_unicode_dictionary_keys.rs
+
+diff --git a/src/io/dwg/dwg_stream_readers/object_reader/objects.rs b/src/io/dwg/dwg_stream_readers/object_reader/objects.rs
+index b2d4642..1705a3b 100644
+--- a/src/io/dwg/dwg_stream_readers/object_reader/objects.rs
++++ b/src/io/dwg/dwg_stream_readers/object_reader/objects.rs
+@@ -757,22 +757,16 @@ pub struct WipeoutVariablesData {
+ //  Reader functions
+ // ════════════════════════════════════════════════════════════════════════
+ 
+-/// Dictionary keys are ASCII identifiers ([A-Z0-9_:]). R13/R14 mis-sizes the
+-/// key string, appending a few control/high bytes from the following field
+-/// ("ACAD_FILTER\u{80}0…"), which broke exact-name lookups (xclip filters,
+-/// gradient round-trip records). The trailing garbage is always non-printable
+-/// or high-bit, so cut the key at the first such byte.
+-/// Trim a dictionary key at the first control character.
+-///
+-/// Keys are arbitrary user text: material, page-setup, layer-state and
+-/// dictionary-variable names routinely contain non-ASCII letters (Swedish
+-/// "GRÅ", "LIMTRÄ", "VITMÅLAD" ...). Cutting at the first byte above 0x7E,
+-/// as this used to do, collapsed such keys ("R" three times in one
+-/// ACAD_MATERIAL dictionary) and the collision was then written back to the
+-/// file. Only control characters can never be part of a key.
+-fn clean_dict_key(name: String) -> String {
+-    match name.find(|c: char| (c as u32) < 0x20) {
+-        Some(pos) => name[..pos].to_string(),
++/// R2007+ stores counted Unicode keys in the text stream. Embedded
++/// controls can be part of an existing key, including before a unique suffix.
++/// Keep the legacy inline-string workaround for older drawings only.
++fn read_dict_key(reader: &mut DwgMergedReader) -> String {
++    let name = reader.read_variable_text();
++    if reader.dxf_version() >= DxfVersion::AC1021 {
++        return name;
++    }
++    match name.split_once(|c: char| (c as u32) < 0x20) {
++        Some((key, _)) => key.to_string(),
+         None => name,
+     }
+ }
+@@ -791,7 +785,7 @@ pub fn read_dictionary(reader: &mut DwgMergedReader, version: DwgVersion) -> Dic
+ 
+     let mut entries = Vec::with_capacity(num_entries as usize);
+     for _ in 0..num_entries {
+-        let name = clean_dict_key(reader.read_variable_text());
++        let name = read_dict_key(reader);
+         let handle = reader.read_handle();
+         entries.push(DictionaryEntry { name, handle });
+     }
+@@ -810,7 +804,7 @@ pub fn read_dictionary_with_default(reader: &mut DwgMergedReader) -> DictionaryW
+ 
+     let mut entries = Vec::with_capacity(num_entries as usize);
+     for _ in 0..num_entries {
+-        let name = clean_dict_key(reader.read_variable_text());
++        let name = read_dict_key(reader);
+         let handle = reader.read_handle();
+         entries.push(DictionaryEntry { name, handle });
+     }
+diff --git a/tests/dwg_unicode_dictionary_keys.rs b/tests/dwg_unicode_dictionary_keys.rs
+new file mode 100644
+index 0000000..a30da5a
+--- /dev/null
++++ b/tests/dwg_unicode_dictionary_keys.rs
+@@ -0,0 +1,64 @@
++//! A counted Unicode string can contain an embedded control character.
++//! Distinct keys must not collapse onto their shared prefix on read.
++use acadrust::objects::{ObjectType, PlaceHolder};
++use acadrust::{CadDocument, DwgReader, DwgWriter, DxfVersion};
++use std::io::Cursor;
++
++fn roundtrip(version: DxfVersion, with_default: bool) {
++    let mut doc = CadDocument::with_version(version);
++    let owner = if with_default {
++        doc.header.acad_plotstylename_dict_handle
++    } else {
++        doc.header.named_objects_dict_handle
++    };
++    let mut expected = Vec::new();
++    for key in ["Å名\u{3}1", "Å名\u{3}2", "Å名", "A\tB"] {
++        let mut item = PlaceHolder::new();
++        item.handle = doc.allocate_handle();
++        item.owner = owner;
++        expected.push((key.to_owned(), item.handle));
++        doc.objects
++            .insert(item.handle, ObjectType::PlaceHolder(item));
++    }
++    match doc.objects.get_mut(&owner).expect("dictionary") {
++        ObjectType::Dictionary(d) => d.entries.extend(expected.clone()),
++        ObjectType::DictionaryWithDefault(d) => d.entries.extend(expected.clone()),
++        _ => panic!("expected a dictionary"),
++    }
++    let bytes = DwgWriter::write_to_vec(&doc).expect("write DWG");
++    let saved = DwgReader::from_stream(Cursor::new(bytes))
++        .read()
++        .expect("read DWG");
++    let entries = match saved.objects.get(&owner).expect("saved dictionary") {
++        ObjectType::Dictionary(d) if !with_default => &d.entries,
++        ObjectType::DictionaryWithDefault(d) if with_default => &d.entries,
++        _ => panic!("dictionary type changed"),
++    };
++    for pair in expected {
++        assert!(entries.contains(&pair), "{version:?} missing {pair:?}");
++    }
++}
++
++#[test]
++fn counted_dictionary_keys_remain_distinct() {
++    for version in [
++        DxfVersion::AC1021,
++        DxfVersion::AC1024,
++        DxfVersion::AC1027,
++        DxfVersion::AC1032,
++    ] {
++        roundtrip(version, false);
++    }
++}
++
++#[test]
++fn counted_keys_with_default_remain_distinct() {
++    for version in [
++        DxfVersion::AC1021,
++        DxfVersion::AC1024,
++        DxfVersion::AC1027,
++        DxfVersion::AC1032,
++    ] {
++        roundtrip(version, true);
++    }
++}
